@@ -28,6 +28,8 @@ TABLES_DIR = Path(__file__).resolve().parent / "tables"
 LOADING = 1.25            # insurer's margin on top of the actuarially fair premium
 MIN_AT_RISK = 30          # survivors needed at the token's age to trust a conditional
 CACHE_TTL = 600
+ESTABLISHED_MCAP = 10e6      # CoinGecko market cap above which a token is "established"
+ESTABLISHED_RESERVE = 1e6    # or total pool liquidity (GeckoTerminal) above this
 _cache: dict[tuple[str, str], tuple[float, dict]] = {}
 
 
@@ -67,6 +69,23 @@ def cohort_chain(f: dict) -> list[str]:
     return chain + [f"venue={v}", "all"]
 
 
+MIN_HZ_COINS = 20        # coins needed in a pooled hazard cell
+
+
+def hazard_alive(t: dict, key: str, n_more: int) -> float | None:
+    """P(alive n_more more days) from a pooled coin-month hazard cell of the listed table."""
+    h = (t.get("hazards") or {}).get(key)
+    if not h or h["n"] < MIN_HZ_COINS:
+        return None
+    stored = sorted(int(k) for k in h["alive_next"])
+    if n_more in stored:
+        return h["alive_next"][str(n_more)]
+    up = [x for x in stored if x >= n_more]
+    if not up:
+        return None
+    return round(h["alive_next"][str(up[0])] ** (n_more / up[0]), 4)  # constant-hazard scaling
+
+
 def oldest_trusted_age(c: dict, n_more: int) -> int | None:
     """Largest age a with enough survivors and room for n_more days in the table."""
     for a in range(min(len(c["S"]) - 1 - n_more, c.get("max_followup_days", 0)), -1, -1):
@@ -79,11 +98,16 @@ def _conditional_chain(table_name: str, chain: list[str], age: int, n_more: int
                        ) -> tuple[float | None, str | None, int | None]:
     """(P(alive n_more more days | alive at age), cohort label, age actually used).
     Exact match in the most specific cohort first; if no table has enough
-    survivors at this age, assume the hazard stays at the oldest trusted age
-    (pessimistic: hazard falls with age)."""
-    cands = [(table_name, k) for k in chain] + [("listed", "all")]
+    survivors at this age, assume the hazard stays at the oldest trusted age of
+    the broadest cohort (pessimistic: hazard falls with age)."""
+    cands = [(table_name, k) for k in chain]   # never mix launch and listed cohorts
     for tname, k in cands:
         t = load_table(tname)
+        if t and k.startswith("hz:"):
+            v = hazard_alive(t, k, n_more)
+            if v is not None:
+                return v, t["hazards"][k]["label"], None   # pooled over ages: no single age used
+            continue
         if t and k in t["cohorts"]:
             v = conditional(t["cohorts"][k], age, n_more)
             if v is not None:
@@ -95,6 +119,20 @@ def _conditional_chain(table_name: str, chain: list[str], age: int, n_more: int
             if a is not None and a < age:
                 return conditional(t["cohorts"][k], a, n_more), t["cohorts"][k]["label"], a
     return None, None, None
+
+
+def _float(x) -> float | None:
+    try:
+        return float(str(x)[:40]) if x not in (None, "") else None
+    except ValueError:
+        return None
+
+
+def _last(rows: list | None) -> float | None:
+    for r in reversed(rows or []):
+        if r and r[1]:
+            return float(r[1])
+    return None
 
 
 # ---------------- live data ----------------
@@ -165,14 +203,35 @@ def _classify(token: TokenRef, d: dict) -> dict:
         out["sources"].append(Source("CoinGecko coin page (price/volume history)", cg.coin_page(d["coingecko_id"])))
     age = (now - born).total_seconds() / 86400 if born else 0.0
     out["age"] = age
-    use_listed = bool(load_table("listed") and cs and age > 365)
-    out["table"] = "listed" if use_listed else "solana"
+    mcap = _last((d.get("chart") or {}).get("market_caps"))
+    reserve = _float(d["token"].get("total_reserve_in_usd"))
+    out["established"] = established = bool(
+        age > 365 or (mcap or 0) >= ESTABLISHED_MCAP or (reserve or 0) >= ESTABLISHED_RESERVE)
+    out["mcap"], out["reserve"] = mcap, reserve
     alive_until = -1
+    out["low_confidence"] = False
 
-    if use_listed:
-        series = cs
-        out["chain"], out["features"] = ["all"], {}
+    if established:
+        # never price an established token off the pump-launch cohort
+        why = (f"{age:.0f} days old" if age > 365 else
+               f"${(mcap or 0) / 1e6:,.0f}M market cap" if (mcap or 0) >= ESTABLISHED_MCAP else
+               f"${(reserve or 0) / 1e6:,.1f}M pool liquidity")
+        out["features"] = {}
+        if load_table("listed") and cs:
+            out["table"] = "listed"
+            out["chain"] = (M.hazard_keys(age, mcap) + M.mcap_keys(age, d.get("chart")) + ["all"])
+            series = cs
+        else:
+            out["table"] = None
+            out["low_confidence"] = True
+            out["chain"] = []
+            series = cs or M.daily_series(d.get("ohlcv") or [], pool_born or now)
+            out["flags"].append(
+                f"LOW CONFIDENCE: established token ({why}) but no CoinGecko history"
+                f"{'' if load_table('listed') else ' table'} to compare it with; "
+                "launch-cohort odds would not apply, so no survival odds are given")
     else:
+        out["table"] = "solana"
         # launch traits from the main pool, aligned to the token's first pool; aggregated
         # CoinGecko volume (all venues) is the better input for the death check when listed
         pool_series = M.daily_series(d.get("ohlcv") or [], pool_born or now)
@@ -201,8 +260,6 @@ def _classify(token: TokenRef, d: dict) -> dict:
         if pools and age < M.EARLY_DAYS and f["vol_bucket"]:
             out["flags"].append(f"only {age:.1f} days old: first-3-day volume ({f['vol_bucket']}) "
                                 "is still accumulating, so the cohort may be too pessimistic")
-        if age > 365:
-            out["flags"].append("older than the 1-year launch window; launch-cohort odds are a floor")
         if token.network != "solana":
             out["flags"].append(f"cohort is Solana launches; {token.network} is not modelled separately")
 
@@ -243,10 +300,19 @@ def _classify(token: TokenRef, d: dict) -> dict:
 
 def _odds(token: TokenRef) -> tuple[SurvivalOdds, dict]:
     c = _classify(token, _fetch(token))
+    if c["low_confidence"]:
+        c["cohort"] = None
+        return SurvivalOdds(
+            token=token, cohort_label="LOW CONFIDENCE: no comparable historical cohort",
+            cohort_size=0, alive_at={}, median_lifespan_days=None, age_days=round(c["age"], 1),
+            conditional_alive={}, hazard_flags=c["flags"], sources=c["sources"], is_stub=False), c
     table = load_table(c["table"])
     if table is None:
         raise RuntimeError("survival tables missing: run scripts/fit_survival.py")
     coh = next((table["cohorts"][k] for k in c["chain"] if k in table["cohorts"]), table["cohorts"]["all"])
+    # for listed coins the headline cohort is the pooled hazard cell that drives the odds
+    hz = next((table["hazards"][k] for k in c["chain"] if k.startswith("hz:") and k in table.get("hazards", {})
+               and table["hazards"][k]["n"] >= MIN_HZ_COINS), None)
     age = int(c["age"])
     cond: dict[int, float] = {}
     flags = list(c["flags"])
@@ -261,7 +327,8 @@ def _odds(token: TokenRef) -> tuple[SurvivalOdds, dict]:
             if used is not None and used < age:
                 extrap.add(used)
     for s in sorted(srcs):
-        flags.append(f"conditional odds at age {age}d come from a broader cohort: {s}")
+        if not s.startswith("CoinGecko-listed coins with") and not s.startswith("CoinGecko-listed coins aged"):
+            flags.append(f"conditional odds at age {age}d come from a broader cohort: {s}")
     if extrap:
         flags.append(f"no cohort has enough survivors aged {age}d; conditional odds assume the hazard "
                      f"seen at age {max(extrap)}d (pessimistic, hazard falls with age)")
@@ -270,10 +337,13 @@ def _odds(token: TokenRef) -> tuple[SurvivalOdds, dict]:
         f"Survival table: {coh['label']} (Kaplan-Meier, fitted {meta['generated_at'][:10]}; "
         f"{meta['death_rule']['text']})", meta["api_source"])]
     horizons = (30, 90, 180, 365, 730, 1825) if c["table"] == "listed" else (7, 30, 90, 180, 365)
+    if hz:
+        flags.append(f"alive_at counts from listing day, for {coh['label']}; conditional odds and the "
+                     f"quote use {hz['label']}")
     odds = SurvivalOdds(
         token=token,
-        cohort_label=coh["label"],
-        cohort_size=coh["n"],
+        cohort_label=hz["label"] if hz else coh["label"],
+        cohort_size=hz["n"] if hz else coh["n"],
         alive_at={h: S_at(coh, h) for h in horizons if h < len(coh["S"])},
         median_lifespan_days=coh["median_days"],
         age_days=round(c["age"], 1),
@@ -294,6 +364,11 @@ def quote_insurance(token: TokenRef, coverage_usd: float, days: int = 30) -> Ins
     odds, c = _odds(token)
     age = int(odds.age_days)
     name = token.symbol or "this token"
+    if c["low_confidence"]:
+        return InsuranceQuote(token=token, coverage_usd=coverage_usd, days=days, death_prob=0.0,
+                              premium_usd=0.0, is_stub=False, explanation=(
+                                  f"NO QUOTE: {name} is an established token and we have no comparable "
+                                  "historical cohort to price it from (death_prob/premium are placeholders)."))
     if c["dead_now"]:
         p_alive, basis = 0.0, None
     else:
@@ -306,8 +381,9 @@ def quote_insurance(token: TokenRef, coverage_usd: float, days: int = 30) -> Ins
         expl = (f"Uninsurable: {name} already meets our death rule, so the premium is the full "
                 f"${coverage_usd:,.0f} of cover.")
     else:
-        expl = (f"Among {basis} that were still alive at age {used} days, {p:.1%} died within the next "
-                f"{days} days, so ${coverage_usd:,.0f} of cover costs ${coverage_usd:,.0f} x {p:.1%} x "
-                f"{LOADING} loading = ${premium:,.2f}.")
+        who = (f"monthly check-ins of {basis}" if used is None else
+               f"{basis} that were still alive at age {used} days")
+        expl = (f"Among {who}, {p:.1%} died within the next {days} days, so ${coverage_usd:,.0f} of "
+                f"cover costs ${coverage_usd:,.0f} x {p:.1%} x {LOADING} loading = ${premium:,.2f}.")
     return InsuranceQuote(token=token, coverage_usd=coverage_usd, days=days, death_prob=p,
                           premium_usd=premium, explanation=expl, is_stub=False)

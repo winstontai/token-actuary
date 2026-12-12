@@ -183,3 +183,45 @@ def test_fetch_failure_degrades_to_broad_cohort(fake):
     o = survival.get_survival_odds(TokenRef("solana", "NOPE"))
     assert not o.is_stub and o.cohort_size == survival.load_table("solana")["cohorts"]["all"]["n"]
     assert any("data gap" in f for f in o.hazard_flags)
+
+
+def test_established_token_never_uses_launch_cohort(fake, monkeypatch):
+    # 2-year-old token with deep liquidity but no CoinGecko history: low confidence, no pump odds
+    d = _fake_fetch(800, [5e6] * 801)
+    d["token"]["total_reserve_in_usd"] = "25000000.123"
+    fake(d)
+    t = TokenRef("solana", "OLD", symbol="OLD")
+    o = survival.get_survival_odds(t)
+    assert o.cohort_size == 0 and o.alive_at == {} and "LOW CONFIDENCE" in o.cohort_label
+    q = survival.quote_insurance(t, 1000)
+    assert q.premium_usd == 0 and q.explanation.startswith("NO QUOTE")
+
+
+def test_young_big_liquidity_token_is_established(fake):
+    d = _fake_fetch(30, [5e6] * 31)
+    d["token"]["total_reserve_in_usd"] = "3000000"
+    fake(d)
+    o = survival.get_survival_odds(TokenRef("solana", "BIG"))
+    assert "Solana launches" not in o.cohort_label
+
+
+def _chart(age_days: int, vol: float, mcap: float) -> dict:
+    now = datetime.now(timezone.utc)
+    t0 = int((now - timedelta(days=age_days)).timestamp() * 1000)
+    pts = range(t0, int(now.timestamp() * 1000), DAY * 1000)
+    return {"prices": [[t, 1.0] for t in pts], "total_volumes": [[t, vol] for t in pts],
+            "market_caps": [[t, mcap] for t in pts]}
+
+
+@pytest.mark.skipif(survival.load_table("listed") is None, reason="listed table not fitted")
+def test_old_listed_token_uses_listed_cohort_with_sane_odds(fake):
+    d = _fake_fetch(30, [5e6] * 31)        # current pools are young...
+    d["chart"] = _chart(1400, 2e7, 1.5e8)  # ...but CoinGecko history is ~4 years
+    d["coingecko_id"] = "oldcoin"
+    fake(d)
+    t = TokenRef("solana", "OLDCG", symbol="OC")
+    o = survival.get_survival_odds(t)
+    assert "CoinGecko" in o.cohort_label and 1390 <= o.age_days <= 1401
+    assert o.conditional_alive[30] >= 0.8   # established coins rarely die within a month
+    q = survival.quote_insurance(t, 1000)
+    assert q.premium_usd < 300

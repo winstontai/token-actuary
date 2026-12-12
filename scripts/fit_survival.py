@@ -28,6 +28,7 @@ from actuary.survival.rawstore import RAW_DIR  # noqa: E402
 TABLES = Path(__file__).resolve().parent.parent / "actuary" / "survival" / "tables"
 HORIZON = 365
 MIN_COHORT = 150
+MIN_LISTED = 60     # landmark cohorts of listed coins (survivors only, so smaller)
 REPORT_DAYS = [1, 3, 7, 14, 30, 60, 90, 180, 365]
 
 
@@ -98,9 +99,45 @@ def load_listed(dead_volume=M.DEAD_VOLUME_USD, drawdown=M.RUG_DRAWDOWN, run_days
         s = M.daily_series(rows_o, born, today=fetched)
         dead = M.dead_days(s, -1, dead_volume, drawdown)
         dur, died = M.lifetime(dead, run_days, complete_days=(fetched - s.start).days)
-        rows.append({"id": r["id"], "status": r["status"], "born": born, "duration": dur, "died": died,
-                     "obs_days": (fetched - s.start).days})
+        row = {"id": r["id"], "status": r["status"], "born": born, "duration": dur, "died": died,
+               "obs_days": (fetched - s.start).days}
+        for L in M.LANDMARKS:
+            row[f"mcap{L}"] = M.mcap_at(ch, L) if dur >= L else None  # only coins alive at L
+        # monthly check-ins while alive: (age, market cap that day) for the pooled hazard table
+        caps = {int(t // 86400000): v for t, v in ch.get("market_caps") or []}
+        d0 = int(prices[0][0] // 86400000)
+        row["checkins"] = [(a, caps.get(d0 + a)) for a in range(0, (dur if died else row["obs_days"]) + 1, 30)]
+        rows.append(row)
     return pd.DataFrame(rows)
+
+
+def listed_hazards(ldf: pd.DataFrame, min_obs: int = 100) -> dict:
+    """Pooled discrete-time hazard: every 30 days a listed coin is alive is one
+    observation; it 'dies within N' if its death day falls in (age, age+N].
+    Observations without N days of follow-up (and no death) are dropped.
+    Overlapping windows from one coin are correlated, so n_obs overstates
+    precision; n_coins is the honest count."""
+    cells: dict[str, dict] = {}
+    for r in ldf.itertuples():
+        for age, m in r.checkins:
+            for key in M.hazard_keys(age, m):
+                c = cells.setdefault(key, {h: [0, 0] for h in M.HZ_HORIZONS} | {"coins": set()})
+                c["coins"].add(r.id)
+                for h in M.HZ_HORIZONS:
+                    if r.died and r.duration <= age + h:
+                        c[h][0] += 1; c[h][1] += 1   # noqa: E702
+                    elif age + h <= r.obs_days:
+                        c[h][1] += 1
+    out = {}
+    for key, c in cells.items():
+        mc, ag = (dict(x.split("=") for x in key[3:].split("|")).get(k) for k in ("mcap", "age"))
+        desc = "CoinGecko-listed coins" + (f" with {mc} market cap" if mc else "") +                (f" aged {ag}" if ag else "")
+        alive = {str(h): round(1 - c[h][0] / c[h][1], 4) for h in M.HZ_HORIZONS if c[h][1] >= min_obs}
+        if alive:
+            out[key] = {"label": f"{desc} (n={len(c['coins']):,} coins, {c[30][1]:,} coin-months)",
+                        "n": len(c["coins"]), "n_obs": {str(h): c[h][1] for h in M.HZ_HORIZONS},
+                        "deaths": {str(h): c[h][0] for h in M.HZ_HORIZONS}, "alive_next": alive}
+    return out
 
 
 def km_table(df: pd.DataFrame, label: str, horizon: int = HORIZON) -> dict:
@@ -223,6 +260,20 @@ def main() -> None:
                            "sample": "Random sample of CoinGecko coins (active and inactive, at population ratio), daily market_chart days=max",
                            "api_source": "coingecko-api:/coins/{id}/market_chart?days=max"},
                   "cohorts": {"all": km_table(ldf, f"coins ever listed on CoinGecko (n={len(ldf):,})", 3650)}}
+        for L in M.LANDMARKS:
+            col = pd.to_numeric(ldf[f"mcap{L}"], errors="coerce")
+            for key, mask, desc in [(f"mcap@{L}d>=100M", col >= 1e8, "$100M+"),
+                                    (f"mcap@{L}d>=10M", col >= 1e7, "$10M+"),
+                                    (f"mcap@{L}d<10M", col < 1e7, "under $10M")]:
+                sub = ldf[mask.fillna(False)]
+                if len(sub) >= MIN_LISTED:
+                    listed["cohorts"][key] = km_table(
+                        sub, f"CoinGecko-listed coins with {desc} market cap at {L} days old (n={len(sub):,})", 3650)
+        listed["hazards"] = listed_hazards(ldf)
+        for k, h in sorted(listed["hazards"].items()):
+            print(f"hazard {k:32s} coins={h['n']:4d} obs30={h['n_obs']['30']:5d} alive_next={h['alive_next']}")
+        for k, c in listed["cohorts"].items():
+            print(f"listed {k:22s} n={c['n']:5d} median={c['median_days']} {c['alive_at']}")
         (TABLES / "listed.json").write_text(json.dumps(listed, separators=(",", ":")), encoding="utf-8")
         c = listed["cohorts"]["all"]
         print("listed:", c["n"], c["median_days"], c["alive_at"])
@@ -281,6 +332,27 @@ def write_findings(meta: dict, sol: dict, listed: dict | None) -> None:
             continue
         w(f"| {k.replace('|', ' & ')} | {c['n']:,} | {c['median_days']} | {_pct(c['alive_at']['7'])} | "
           f"{_pct(c['alive_at']['30'])} | {_pct(c['alive_at']['90'])} | {_pct(c['alive_at']['180'])} |")
+    if listed:
+        w("\n## Coins listed on CoinGecko (used for established tokens)\n")
+        w("Tokens older than 365 days, or with $10M+ market cap or $1M+ pool liquidity, are never priced off "
+          "the launch cohort. They use this cohort, matched by market cap at the latest age landmark they "
+          "have passed (90/365/730 days). If no CoinGecko history exists the agent returns LOW CONFIDENCE "
+          "and no quote. Death uses the same rule on CoinGecko's aggregated daily volume.\n")
+        w("| cohort | n | median days | 90d | 1y | 2y | 3y | 5y |")
+        w("|---|---|---|---|---|---|---|---|")
+        for k, c in listed["cohorts"].items():
+            aa = c["alive_at"]
+            w(f"| {c['label']} | {c['n']:,} | {c['median_days']} | {_pct(aa.get('90'))} | {_pct(aa.get('365'))} | "
+              f"{_pct(aa.get('730'))} | {_pct(aa.get('1095'))} | {_pct(aa.get('1825'))} |")
+    if listed and listed.get("hazards"):
+        w("\nPooled monthly check-ins (every 30 days a listed coin is alive is one observation; "
+          "cells under 20 coins are not used live). P(still alive N days later):\n")
+        w("| cell | coins | coin-months | 7d | 30d | 90d | 365d |")
+        w("|---|---|---|---|---|---|---|")
+        for k, h in sorted(listed["hazards"].items(), key=lambda kv: kv[0]):
+            an = h["alive_next"]
+            w(f"| {k[3:].replace('|', ' & ')} | {h['n']:,} | {h['n_obs']['30']:,} | {_pct(an.get('7'))} | "
+              f"{_pct(an.get('30'))} | {_pct(an.get('90'))} | {_pct(an.get('365'))} |")
     w("\n## Snapshot flags (current state, NOT at launch)\n")
     w("Among tokens with $10k+ first-3-day volume. These flags are read today, so for dead tokens "
       "they describe the corpse (e.g. holders concentrate after everyone else sold). Treat as context, not cause.\n")
@@ -291,9 +363,15 @@ def write_findings(meta: dict, sol: dict, listed: dict | None) -> None:
           f"{_pct(h.get('alive90_without'))} | {h.get('ratio_90') or 'too few'} |")
     w("\n## Sampling and caveats\n")
     w(f"- {meta['sample']}.")
-    w("- GeckoTerminal's megafilter index is much denser for the last ~30 days (thousands of pools/hour, "
-      "including every pump.fun bonding curve) than for older days (tens/hour), so older launch days are "
-      "a thinner and possibly survivor-tilted sample. Survival by launch-age band:\n")
+    w("- **Thin older launch days tilt long horizons upward.** GeckoTerminal's megafilter returns thousands "
+      "of Solana pools per hour for the last ~30 days (every pump.fun bonding curve included) but only "
+      "tens per hour for older days, and a handful for launches 8+ months old. The pools that dropped out "
+      "of the index are most likely ones that never traded, so older days are a survivor-tilted sample. "
+      "Every launch day gets the same number of sampled tokens, so short horizons (1-30 days) are set "
+      "mostly by full-population recent days and are the most trustworthy, while 90-365-day survival can "
+      "only come from older launches and should be read as an **upper bound** (the true share of launches "
+      "alive at 90+ days is probably lower). The 1-day median lifespan is barely affected. "
+      "Survival by launch-age band:\n")
     w("| launched | n | median | 7d | 30d | 90d |")
     w("|---|---|---|---|---|---|")
     for b, t in meta["by_launch_band"].items():

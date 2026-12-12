@@ -160,6 +160,59 @@ def early_features(s: Daily, dex: str | None, launchpad: dict | None, born: date
     }
 
 
+# ---------------- listed-coin landmarks ----------------
+
+LANDMARKS = (90, 365, 730)
+
+
+def mcap_at(chart: dict | None, age_days: int) -> float | None:
+    """CoinGecko market cap on the day the coin was `age_days` old (from its first
+    market_chart point); None if unknown (0 = no circulating supply data)."""
+    caps = (chart or {}).get("market_caps") or []
+    prices = (chart or {}).get("prices") or []
+    if not caps or not prices:
+        return None
+    target = prices[0][0] + age_days * 86400000
+    best = min(caps, key=lambda r: abs(r[0] - target))
+    if abs(best[0] - target) > 3 * 86400000 or not best[1]:
+        return None
+    return float(best[1])
+
+
+HZ_HORIZONS = (7, 14, 30, 60, 90, 180, 365)
+
+
+def mcap_bucket(m: float | None) -> str | None:
+    if not m:
+        return None
+    return "<$1M" if m < 1e6 else "$1M-10M" if m < 1e7 else "$10M-100M" if m < 1e8 else "$100M+"
+
+
+def age_band(age_days: float) -> str:
+    return "<1y" if age_days < 365 else "1-2y" if age_days < 730 else "2y+"
+
+
+def hazard_keys(age_days: float, mcap: float | None) -> list[str]:
+    """Pooled coin-month hazard cells for a listed coin, most specific first."""
+    b, a = mcap_bucket(mcap), age_band(age_days)
+    keys = [f"hz:mcap={b}|age={a}", f"hz:mcap={b}"] if b else []
+    return keys + [f"hz:age={a}"]
+
+
+def mcap_keys(age_days: float, chart: dict | None) -> list[str]:
+    """Landmark cohort keys for a listed coin alive at `age_days`, most specific first:
+    the latest landmark it has passed, bucketed by its market cap on that day."""
+    keys = []
+    for L in sorted((x for x in LANDMARKS if x <= age_days), reverse=True):
+        m = mcap_at(chart, L)
+        if m is None:
+            continue
+        if m >= 1e8:
+            keys.append(f"mcap@{L}d>=100M")
+        keys.append(f"mcap@{L}d>=10M" if m >= 1e7 else f"mcap@{L}d<10M")
+    return keys
+
+
 def snapshot_flags(info_attrs: dict | None) -> dict:
     """Current-state flags from /tokens/{addr}/info. SNAPSHOTS: measured today,
     not at launch, so for dead tokens they describe the corpse."""
