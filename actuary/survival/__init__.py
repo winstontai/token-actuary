@@ -277,7 +277,11 @@ def _classify(token: TokenRef, d: dict) -> dict:
         h = hz.get(flag) or {}
         if h.get("ratio_90") is None:
             return "too few cohort tokens with this flag to measure its effect"
-        return (f"cohort tokens with it had {h['ratio_90']:.2f}x the 90-day survival of those "
+        r = h["ratio_90"]
+        if r >= 1:
+            return (f"in our cohort it did NOT predict earlier death (tokens with it had {r:.2f}x the "
+                    f"90-day survival, n={h['n_with']} vs {h['n_without']}; likely a snapshot artefact)")
+        return (f"cohort tokens with it had {r:.2f}x the 90-day survival of those "
                 f"without (n={h['n_with']} vs {h['n_without']})")
 
     if snap["mint_live"]:
@@ -290,8 +294,10 @@ def _classify(token: TokenRef, d: dict) -> dict:
         h = hz.get("has_socials") or {}
         msg = "no website or socials listed (snapshot)"
         if h.get("alive90_with"):
-            msg += (f": cohort tokens without socials had {h['alive90_without'] / h['alive90_with']:.2f}x "
-                    f"the 90-day survival of those with (n={h['n_without']} vs {h['n_with']})")
+            r = h["alive90_without"] / h["alive90_with"]
+            msg += (f": cohort tokens without socials had {r:.2f}x the 90-day survival of those with "
+                    f"(n={h['n_without']} vs {h['n_with']})"
+                    + ("; did NOT predict earlier death, likely a snapshot artefact" if r >= 1 else ""))
         out["flags"].append(msg)
     if snap["honeypot"]:
         out["flags"].append("GeckoTerminal flags this token as a honeypot")

@@ -152,6 +152,25 @@ def process_day(day: int, hours: list[int], tokens_per_day: int, seen: set[str],
     return out
 
 
+def listed_before(cgid: str, pool_created_at: str) -> dict:
+    """CoinGecko prices for `cgid` from 2013 up to 2 days before the pool: non-empty means
+    the token existed before this launch (bridged/old token such as WBTC)."""
+    to = int(M.parse_ts(pool_created_at).timestamp()) - 2 * 86400
+    return cached(f"listed_before/{cgid}.json", lambda: cg.get(
+        f"/coins/{cgid}/market_chart/range", {"vs_currency": "usd", "from": 1356998400, "to": to}))
+
+
+def check_listed(manifest_path: Path) -> None:
+    for line in manifest_path.read_text(encoding="utf-8").splitlines():
+        r = json.loads(line)
+        if r.get("coingecko_coin_id"):
+            try:
+                listed_before(r["coingecko_coin_id"], r["pool_created_at"])
+            except cg.CoinGeckoError as e:
+                log(f"listed_before {r['coingecko_coin_id']}: {e.status}")
+    log("check-listed done")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--days", type=int, default=365)
@@ -163,9 +182,14 @@ def main() -> None:
                     help="only fetch /info for tokens with at least this first-3-day volume (USD)")
     ap.add_argument("--topup-hours", type=int, default=0,
                     help="re-visit days with < tokens-per-day tokens using up to this many hours in total")
+    ap.add_argument("--check-listed", action="store_true",
+                    help="only flag cohort tokens whose CoinGecko history predates their pool")
     args = ap.parse_args()
 
     manifest_path = RAW_DIR / "manifest.jsonl"
+    if args.check_listed:
+        check_listed(manifest_path)
+        return
     done_days: set[int] = set()
     seen: set[str] = set()
     per_day: dict[int, int] = {}

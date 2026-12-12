@@ -39,10 +39,16 @@ def file_date(p: Path):
 def load_solana(dead_volume=M.DEAD_VOLUME_USD, drawdown=M.RUG_DRAWDOWN, run_days=M.DEAD_RUN_DAYS,
                 with_features=True) -> pd.DataFrame:
     rows = []
+    old_tokens = 0
     for line in (RAW_DIR / "manifest.jsonl").read_text(encoding="utf-8").splitlines():
         r = json.loads(line)
         if not r.get("ohlcv_ok"):
             continue
+        if r.get("coingecko_coin_id"):
+            lb = RAW_DIR / "listed_before" / f"{r['coingecko_coin_id']}.json"
+            if lb.exists() and json.loads(lb.read_text(encoding="utf-8")).get("prices"):
+                old_tokens += 1
+                continue  # priced on CoinGecko before this pool existed: not a new launch
         p = RAW_DIR / "ohlcv" / f"{r['main_pool']}.json"
         if not p.exists():
             continue
@@ -71,7 +77,9 @@ def load_solana(dead_volume=M.DEAD_VOLUME_USD, drawdown=M.RUG_DRAWDOWN, run_days
             attrs = json.loads(ip.read_text(encoding="utf-8"))["data"]["attributes"] if ip.exists() else None
             row.update(M.snapshot_flags(attrs))
         rows.append(row)
-    return pd.DataFrame(rows)
+    df = pd.DataFrame(rows).drop_duplicates("token", keep="first").reset_index(drop=True)
+    df.attrs["dropped_old_listed"] = old_tokens
+    return df
 
 
 def load_listed(dead_volume=M.DEAD_VOLUME_USD, drawdown=M.RUG_DRAWDOWN, run_days=M.DEAD_RUN_DAYS
@@ -226,11 +234,12 @@ def main() -> None:
                        "text": (f"dead = first day of {M.DEAD_RUN_DAYS}+ consecutive days with volume "
                                 f"< ${M.DEAD_VOLUME_USD:,.0f} or price down >= {M.RUG_DRAWDOWN:.0%} from peak")},
         "sample": ("Random 1-hour launch slices from GeckoTerminal megafilter (sorted by creation, "
-                   "no liquidity floor), 2 per day for 365 days; tokens whose first pool predates the "
-                   "slice dropped"),
+                   "no liquidity floor), 2 per day for 365 days plus up to 4-6 per sparse older day; tokens "
+                   "whose first pool predates the slice by 2+ days dropped"),
         "n_tokens": int(len(df)), "n_deaths": int(df["died"].sum()), "n_revived": int(df["revived"].sum()),
         "launch_range": [df["born"].min().isoformat(), df["born"].max().isoformat()],
         "min_cohort": MIN_COHORT,
+        "n_dropped_old_listed": int(df.attrs.get("dropped_old_listed", 0)),
         "api_source": "coingecko-api:/onchain/pools/megafilter?networks=solana",
     }
     if args.sensitivity:
@@ -245,7 +254,9 @@ def main() -> None:
     meta["by_launch_band"] = {}
     for b, sub in df.groupby("band", observed=True):
         t = km_table(sub, str(b))
-        meta["by_launch_band"][str(b)] = {"n": t["n"], "alive_at": t["alive_at"], "median_days": t["median_days"]}
+        meta["by_launch_band"][str(b)] = {
+            "n": t["n"], "alive_at": t["alive_at"], "median_days": t["median_days"],
+            "venue_share": {k: round(float(v), 3) for k, v in sub["venue"].value_counts(normalize=True).items()}}
     (TABLES / "solana.json").write_text(json.dumps({"meta": meta, **sol}, separators=(",", ":")),
                                         encoding="utf-8")
     for k, c in sol["cohorts"].items():
@@ -362,16 +373,32 @@ def write_findings(meta: dict, sol: dict, listed: dict | None) -> None:
         w(f"| {h['desc']} | {h['n_with']} | {h['n_without']} | {_pct(h.get('alive90_with'))} | "
           f"{_pct(h.get('alive90_without'))} | {h.get('ratio_90') or 'too few'} |")
     w("\n## Sampling and caveats\n")
-    w(f"- {meta['sample']}.")
-    w("- **Thin older launch days tilt long horizons upward.** GeckoTerminal's megafilter returns thousands "
-      "of Solana pools per hour for the last ~30 days (every pump.fun bonding curve included) but only "
-      "tens per hour for older days, and a handful for launches 8+ months old. The pools that dropped out "
-      "of the index are most likely ones that never traded, so older days are a survivor-tilted sample. "
-      "Every launch day gets the same number of sampled tokens, so short horizons (1-30 days) are set "
-      "mostly by full-population recent days and are the most trustworthy, while 90-365-day survival can "
-      "only come from older launches and should be read as an **upper bound** (the true share of launches "
-      "alive at 90+ days is probably lower). The 1-day median lifespan is barely affected. "
-      "Survival by launch-age band:\n")
+    w(f"- {meta['sample']}. Also dropped: {meta.get('n_dropped_old_listed', 0)} tokens that CoinGecko "
+      "priced before their sampled pool existed (bridged/old tokens such as WBTC or tokenized stocks).")
+    bands = meta["by_launch_band"]
+    rec = [b for b in bands if b in ("<30d ago", "30-89d ago")]
+    old_ = [b for b in bands if b in ("90-179d ago", "180-365d ago")]
+
+    def share(bs, venue):
+        tot = sum(bands[b]["n"] for b in bs)
+        return sum(bands[b]["n"] * bands[b]["venue_share"].get(venue, 0) for b in bs) / max(tot, 1)
+
+    def s30(bs):
+        return ", ".join(f"{_pct(bands[b]['alive_at']['30'])} ({b})" for b in bs)
+
+    w("- **Older launch days are thin and differently mixed; this tilts long horizons DOWN, not up.** "
+      "GeckoTerminal's megafilter returns thousands of Solana pools per hour for the last ~30 days but only "
+      "tens per hour for older days, and a handful for launches 8+ months old. We expected the thinning to "
+      "favour survivors. Instead it mostly removed never-graduated pump.fun bonding curves "
+      f"({_pct(share(rec, 'launchpad, not graduated in 3d'))} of launches in the last 90 days, "
+      f"{_pct(share(old_, 'launchpad, not graduated in 3d'))} of older ones), leaving older days dominated by "
+      f"direct PumpSwap pools ({_pct(share(old_, 'PumpSwap pool'))} vs "
+      f"{_pct(share(rec, 'PumpSwap pool'))} recently). Those are almost all one-day pools: a single day of "
+      "heavy, likely wash-traded volume, then nothing. Result: 30-day survival is "
+      f"{s30(rec)} for recent launches but {s30(old_)} for older ones. "
+      "Since 90-365-day survival can only be measured on older launches, the all-launch long-horizon "
+      "numbers are probably a **lower bound** for an ordinary launch. Per-venue cohorts (which the agent "
+      "uses) are less affected by the mix. The 1-day median is unaffected. By launch-age band:\n")
     w("| launched | n | median | 7d | 30d | 90d |")
     w("|---|---|---|---|---|---|")
     for b, t in meta["by_launch_band"].items():
