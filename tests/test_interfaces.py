@@ -1,0 +1,479 @@
+"""Interfaces tests: tool handlers, rendering, MCP server, Telegram handlers, Claude loop.
+
+No network and no tokens: every part API and cg.get is replaced with fakes, Telegram
+Update/Context objects are mocks, and Claude is a scripted fake client.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import subprocess
+import sys
+from html.parser import HTMLParser
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from actuary.contracts import (DDMemo, ExitWarning, Fact, Holding, InsuranceQuote, MoveEvent, MoveNote,
+                               Source, SurvivalOdds, TokenRef)
+from actuary.interfaces import agent as agent_mod
+from actuary.interfaces import render, telegram_bot as bot, tools
+from actuary.interfaces.store import SubscriptionStore
+
+ROOT = Path(__file__).resolve().parent.parent
+WALLET = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU"
+GT = "https://www.geckoterminal.com/solana/tokens/WIFaddr"
+
+
+# --------------------------------------------------------------------------- fakes
+
+def _token(query="WIF", network=None):
+    return TokenRef(network=network or "solana", address="WIFaddr", symbol="WIF", name="dogwifhat <b>")
+
+
+def _odds(token, stub=True):
+    return SurvivalOdds(token=token, cohort_label="Solana launches, <$10k day-1 volume", cohort_size=4212,
+                        alive_at={30: 0.21, 90: 0.09, 180: 0.04}, median_lifespan_days=6.0, age_days=12.0,
+                        conditional_alive={7: 0.55, 30: 0.25}, hazard_flags=["mint authority live"],
+                        sources=[Source("cohort table", "coingecko-api:/onchain/pools/megafilter"),
+                                 Source("WIF on GeckoTerminal", GT)], is_stub=stub)
+
+
+def _quote(token, coverage, days=30):
+    return InsuranceQuote(token=token, coverage_usd=coverage, days=days, death_prob=0.43,
+                          premium_usd=round(coverage * 0.43, 2), explanation="43% of similar tokens died.",
+                          is_stub=True)
+
+
+def _memo(query, network=None):
+    t = _token(query, network)
+    return DDMemo(token=t, markdown="*WIF* memo\nTop\\-10 holders: [62.4%](https://www.geckoterminal.com/x) <script>",
+                  facts=[Fact("Top-10 holder share", "62.4%", Source("holders", GT))],
+                  survival=_odds(t), quote=_quote(t, 1000), is_stub=True)
+
+
+def _holdings(wallet, network="solana"):
+    return [Holding(token=_token(), amount=1e6, value_usd=512.0)]
+
+
+def _warnings(wallet, network="solana"):
+    return [ExitWarning(token=_token(), wallet=wallet, severity="warn", reason="day 12, volume down 70%",
+                        prob_dead_within={7: 0.81}, sources=[Source("pool", GT)], is_stub=True)]
+
+
+def _detect(tokens=None, threshold_pct=20.0):
+    return [MoveEvent(token=(tokens or [_token()])[0], pct_change=42.0, window="1h", price_usd=0.0123)]
+
+
+def _explain(event):
+    return MoveNote(event=event, markdown="*WIF* +42% in 1h", drivers=[Fact("New pool", "$80k", Source("pool", GT))],
+                    survival_context="68% died within 14 days after pumps like this", is_stub=True)
+
+
+@pytest.fixture
+def parts(monkeypatch):
+    """Replace every part API (and the CoinGecko client) with offline fakes."""
+    calls = {"cg": []}
+    monkeypatch.setattr(tools.dd, "resolve_token", _token)
+    monkeypatch.setattr(tools.dd, "build_memo", _memo)
+    monkeypatch.setattr(tools.survival, "get_survival_odds", _odds)
+    monkeypatch.setattr(tools.survival, "quote_insurance", _quote)
+    monkeypatch.setattr(tools.moves, "detect_moves", _detect)
+    monkeypatch.setattr(tools.moves, "explain_move", _explain)
+    monkeypatch.setattr(tools.watcher, "get_holdings", _holdings)
+    monkeypatch.setattr(tools.watcher, "check_wallet", _warnings)
+
+    def fake_get(path, params=None):
+        calls["cg"].append(path)
+        return {"data": {"attributes": {"token_prices": {"wifaddr": "2.00"}}}}
+    monkeypatch.setattr(tools.cg, "get", fake_get)
+    return calls
+
+
+class TagChecker(HTMLParser):
+    """Asserts Telegram-HTML validity: only supported tags, all balanced."""
+    ALLOWED = {"b", "i", "u", "s", "code", "pre", "a"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.stack = []
+
+    def handle_starttag(self, tag, attrs):
+        assert tag in self.ALLOWED, f"unsupported tag <{tag}>"
+        if tag == "a":
+            href = dict(attrs).get("href", "")
+            assert href.startswith(("http://", "https://")), href
+        self.stack.append(tag)
+
+    def handle_endtag(self, tag):
+        assert self.stack and self.stack[-1] == tag, f"unbalanced </{tag}> in {self.stack}"
+        self.stack.pop()
+
+
+def assert_valid_html(html: str):
+    p = TagChecker()
+    p.feed(html)
+    p.close()
+    assert not p.stack, f"unclosed tags {p.stack}"
+
+
+# --------------------------------------------------------------------------- tool handlers
+
+def test_tool_handlers_return_json_dicts(parts):
+    odds = tools.get_survival_odds("WIF")
+    assert odds["cohort_size"] == 4212 and odds["is_stub"] is True
+    assert odds["display"]["alive_at"]["day 90"] == "9.0%"
+    assert odds["alive_at"] == {"30": 0.21, "90": 0.09, "180": 0.04}
+
+    memo = tools.due_diligence("WIF", "solana")
+    assert memo["facts"][0]["source"]["url"] == GT and isinstance(memo["generated_at"], str)
+
+    move = tools.explain_move("WIF")
+    assert move["moved"] is True and move["event"]["pct_change"] == 42.0
+
+    quote = tools.insurance_quote("WIF", 500, 14)
+    assert quote["premium_usd"] == 215.0 and quote["days"] == 14 and quote["display"]["death_prob"] == "43%"
+
+    wallet = tools.check_wallet(WALLET)
+    assert wallet["warnings"][0]["severity"] == "warn" and wallet["holdings"][0]["value_usd"] == 512.0
+    assert wallet["is_stub"] is True
+
+    for result in (odds, memo, move, quote, wallet):
+        json.dumps(result)                              # JSON-serialisable for MCP / Claude
+
+
+def test_explain_move_when_nothing_moved(parts, monkeypatch):
+    monkeypatch.setattr(tools.moves, "detect_moves", lambda tokens=None, threshold_pct=20.0: [])
+    out = tools.explain_move("WIF", threshold_pct=5)
+    assert out["moved"] is False and "5%" in out["message"]
+
+
+@pytest.mark.parametrize("quoted, verdict", [(2.02, "allow"), (2.10, "warn"), (2.50, "block"), (1.0, "block")])
+def test_price_check_verdicts(parts, quoted, verdict):
+    out = tools.price_check("WIF", quoted)
+    assert out["verdict"] == verdict
+    assert out["market_price_usd"] == 2.0
+    assert out["sources"][0]["url"] == GT
+    assert parts["cg"] == ["/onchain/simple/networks/solana/token_price/WIFaddr"]
+
+
+def test_price_check_without_market_price_warns(parts, monkeypatch):
+    def boom(path, params=None):
+        raise RuntimeError("COINGECKO_API_KEY is not set")
+    monkeypatch.setattr(tools.cg, "get", boom)
+    out = tools.price_check("WIF", 1.0)
+    assert out["verdict"] == "warn" and out["market_price_usd"] is None
+
+
+@pytest.mark.parametrize("name, args", [
+    ("insurance_quote", {"query": "WIF", "coverage_usd": -5}),
+    ("insurance_quote", {"query": "WIF", "coverage_usd": 10, "days": 9999}),
+    ("check_wallet", {"wallet": "not-a-wallet"}),
+    ("get_survival_odds", {"query": "  "}),
+    ("price_check", {"query": "WIF"}),
+    ("nope", {}),
+])
+def test_run_tool_rejects_bad_input(parts, name, args):
+    with pytest.raises(tools.ToolInputError):
+        tools.run_tool(name, args)
+
+
+def test_anthropic_tool_specs_match_handlers():
+    specs = tools.anthropic_tools()
+    assert {s["name"] for s in specs} == set(tools.HANDLERS)
+    for s in specs:
+        assert len(s["description"]) > 80
+        assert set(s["input_schema"]["required"]) <= set(s["input_schema"]["properties"])
+
+
+# --------------------------------------------------------------------------- rendering
+
+def test_renderers_produce_valid_html_with_badge_and_links(parts):
+    t = _token()
+    pieces = [
+        render.render_odds(_odds(t)),
+        render.render_quote(_quote(t, 1000)),
+        render.render_memo(_memo("WIF")),
+        render.render_move(_explain(_detect()[0])),
+        render.render_warning(_warnings(WALLET)[0]),
+        render.render_wallet(tools.wallet_report(WALLET)),
+        render.render_price(tools.price_verdict("WIF", 2.5)),
+    ]
+    for html in pieces:
+        assert_valid_html(html)
+    assert all(render.STUB_BADGE in h for h in pieces[:6])
+    assert render.STUB_BADGE not in pieces[6]             # live price data, no badge
+    odds_html = pieces[0]
+    assert f'<a href="{GT}">' in odds_html                 # inline source link
+    assert "<code>coingecko-api:/onchain/pools/megafilter</code>" in odds_html   # non-URL source not a link
+    assert "&lt;b&gt;" in odds_html and "&lt;$10k" in odds_html                  # data is escaped
+    assert "&lt;script&gt;" in pieces[2]
+
+
+def test_no_badge_for_real_data():
+    assert render.badge(_odds(_token(), stub=False)) == ""
+
+
+def test_md_to_html_handles_telegram_and_markdownv2():
+    html = render.md_to_html("*Bold* and **also** _it_ `c<1>`\n# Head\n- item [src](https://x.io/a?b=1&c=2)\n"
+                             "Top\\-10 \\(62\\.4%\\) [bad](javascript:alert(1)) a_b_c")
+    assert_valid_html(html)
+    assert "<b>Bold</b>" in html and "<b>also</b>" in html and "<i>it</i>" in html
+    assert "<code>c&lt;1&gt;</code>" in html and "<b>Head</b>" in html
+    assert '<a href="https://x.io/a?b=1&amp;c=2">src</a>' in html
+    assert "Top-10 (62.4%)" in html and "a_b_c" in html
+    assert 'href="javascript' not in html
+
+
+def test_chunk_respects_telegram_limit():
+    text = "\n".join(f"<b>line {i}</b> " + "x" * 90 for i in range(200))
+    parts = render.chunk(text)
+    assert len(parts) > 1 and all(len(p) <= render.TELEGRAM_LIMIT for p in parts)
+    assert "\n".join(parts) == text
+    for p in parts:
+        assert_valid_html(p)
+
+
+# --------------------------------------------------------------------------- MCP server
+
+def test_mcp_server_lists_and_calls_tools(parts):
+    from mcp.client.client import Client
+    from actuary.interfaces.mcp_server import mcp
+
+    async def go():
+        async with Client(mcp) as client:
+            listed = await client.list_tools()
+            names = {t.name for t in listed.tools}
+            assert names == {"get_survival_odds", "due_diligence", "explain_move", "insurance_quote",
+                             "check_wallet", "price_check"}
+            for t in listed.tools:
+                assert t.description and len(t.description) > 80
+                assert "query" in t.input_schema["properties"] or "wallet" in t.input_schema["properties"]
+
+            ok = await client.call_tool("insurance_quote", {"query": "WIF", "coverage_usd": 500, "days": 14})
+            assert not ok.is_error
+            assert ok.structured_content["premium_usd"] == 215.0
+            assert json.loads(ok.content[0].text)["is_stub"] is True
+
+            pc = await client.call_tool("price_check", {"query": "WIF", "quoted_price_usd": 2.5})
+            assert pc.structured_content["verdict"] == "block"
+
+            bad = await client.call_tool("check_wallet", {"wallet": "nope"})
+            assert bad.is_error and "Solana address" in bad.content[0].text
+    asyncio.run(go())
+
+
+# --------------------------------------------------------------------------- Telegram handlers
+
+def make_update(text="", chat_id=42):
+    message = MagicMock()
+    message.text = text
+    message.reply_text = AsyncMock()
+    return SimpleNamespace(effective_message=message, message=message,
+                           effective_chat=SimpleNamespace(id=chat_id))
+
+
+def make_context(store, args=(), agent=None):
+    b = MagicMock()
+    b.send_chat_action = AsyncMock()
+    b.send_message = AsyncMock()
+    return SimpleNamespace(args=list(args), bot=b, bot_data={"store": store, "agent": agent}, chat_data={})
+
+
+def replies(update) -> list[str]:
+    out = []
+    for call in update.effective_message.reply_text.call_args_list:
+        assert call.kwargs["parse_mode"] == "HTML"
+        assert_valid_html(call.args[0])
+        out.append(call.args[0])
+    return out
+
+
+@pytest.fixture
+def store(tmp_path):
+    return SubscriptionStore(tmp_path / "subs.json")
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def test_start_and_usage_messages(store):
+    u = make_update()
+    run(bot.cmd_start(u, make_context(store)))
+    assert "/dd" in replies(u)[0]
+    for handler in (bot.cmd_dd, bot.cmd_odds, bot.cmd_insure, bot.cmd_price, bot.cmd_watch):
+        u = make_update()
+        run(handler(u, make_context(store)))
+        assert "Usage" in replies(u)[0]
+
+
+def test_dd_odds_insure_price_commands(parts, store):
+    u = make_update()
+    run(bot.cmd_dd(u, make_context(store, ["WIF"])))
+    assert "62.4%" in replies(u)[0] and render.STUB_BADGE in replies(u)[0]
+
+    u = make_update()
+    run(bot.cmd_odds(u, make_context(store, ["WIF", "solana"])))
+    assert "4,212" in replies(u)[0] and "9.0%" in replies(u)[0]
+
+    u = make_update()
+    run(bot.cmd_insure(u, make_context(store, ["WIF", "$1,000", "14"])))
+    assert "$430.00" in replies(u)[0] and "14 days" in replies(u)[0]
+
+    u = make_update()
+    run(bot.cmd_insure(u, make_context(store, ["WIF", "lots"])))
+    assert "must be a number" in replies(u)[0]
+
+    u = make_update()
+    run(bot.cmd_price(u, make_context(store, ["WIF", "2.01"])))
+    assert "ALLOW" in replies(u)[0]
+
+
+def test_handler_crash_gives_friendly_reply(parts, store, monkeypatch):
+    def boom(*a, **k):
+        raise ConnectionError("CoinGecko down")
+    monkeypatch.setattr(tools.dd, "build_memo", boom)
+    u = make_update()
+    run(bot.cmd_dd(u, make_context(store, ["WIF"])))
+    assert "Something went wrong" in replies(u)[0]
+
+
+def test_watch_unwatch_and_persistence(parts, store, tmp_path):
+    u = make_update()
+    run(bot.cmd_watch(u, make_context(store, [WALLET])))
+    text = replies(u)[0]
+    assert "Watching" in text and "WARN" in text and "$512.00" in text
+    assert store.wallets(42) == [{"wallet": WALLET, "network": "solana"}]
+    assert SubscriptionStore(tmp_path / "subs.json").all() == {42: [{"wallet": WALLET, "network": "solana"}]}
+
+    u = make_update()
+    run(bot.cmd_watch(u, make_context(store, ["bogus"])))
+    assert "Solana address" in replies(u)[0]
+
+    u = make_update()
+    run(bot.cmd_watching(u, make_context(store)))
+    assert WALLET in replies(u)[0]
+
+    u = make_update()
+    run(bot.cmd_unwatch(u, make_context(store)))
+    assert "Stopped watching" in replies(u)[0] and store.all() == {}
+
+
+def test_scan_job_pushes_warnings_and_moves_once(parts, store):
+    store.add(42, WALLET)
+    store.add(7, WALLET)
+    ctx = make_context(store)
+    run(bot.scan_job(ctx))
+    sent = ctx.bot.send_message.call_args_list
+    chats = sorted(c.args[0] for c in sent)
+    assert chats == [7, 7, 42, 42]                      # one warning + one move note per chat
+    for c in sent:
+        assert c.kwargs["parse_mode"] == "HTML"
+        assert_valid_html(c.args[1])
+    assert any("+42.0%" in c.args[1] for c in sent)
+    run(bot.scan_job(ctx))                               # same alerts again: suppressed by cooldown
+    assert len(ctx.bot.send_message.call_args_list) == 4
+
+
+def test_free_text_without_agent(store):
+    u = make_update("should I buy WIF?")
+    run(bot.on_text(u, make_context(store, agent=None)))
+    assert "ANTHROPIC_API_KEY" in replies(u)[0]
+
+
+def test_free_text_routes_through_agent(store):
+    fake = MagicMock()
+    fake.answer.return_value = agent_mod.AgentReply(
+        "Of *4,212* similar launches, 9% were alive at 90 days. [source](https://www.geckoterminal.com/x)",
+        tool_calls=[("get_survival_odds", {"query": "WIF"}, {"is_stub": True, "cohort_size": 4212})],
+        unverified=["77"])
+    u = make_update("should I buy WIF?")
+    ctx = make_context(store, agent=fake)
+    run(bot.on_text(u, ctx))
+    text = replies(u)[0]
+    assert "<b>4,212</b>" in text and render.STUB_BADGE in text and "unverified: 77" in text
+    assert fake.answer.call_args.args[0] == "should I buy WIF?"
+    assert len(ctx.chat_data["history"]) == 2
+
+
+def test_build_application_registers_handlers_and_job(store):
+    app = bot.build_application("123456:TEST-token", store=store, agent=None)
+    commands = {c for group in app.handlers.values() for h in group for c in getattr(h, "commands", ())}
+    assert {"start", "dd", "odds", "insure", "price", "watch", "unwatch", "watching"} <= commands
+    assert app.job_queue is not None and app.job_queue.get_jobs_by_name("wallet-scan")
+    assert app.bot_data["store"] is store
+
+
+def test_run_bot_without_token_exits_clearly():
+    env = {**os.environ, "TELEGRAM_BOT_TOKEN": ""}
+    proc = subprocess.run([sys.executable, str(ROOT / "run_bot.py")], env=env, capture_output=True,
+                          text=True, timeout=60)
+    assert proc.returncode == 2
+    assert "TELEGRAM_BOT_TOKEN is not set" in proc.stderr
+
+
+# --------------------------------------------------------------------------- Claude loop
+
+def block(type_, **kw):
+    return SimpleNamespace(type=type_, **kw)
+
+
+class FakeClaude:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.requests = []
+        self.beta = SimpleNamespace(messages=SimpleNamespace(create=self._create))
+
+    def _create(self, **kwargs):
+        self.requests.append({**kwargs, "messages": list(kwargs["messages"])})
+        return self.responses.pop(0)
+
+
+def test_agent_runs_tools_then_answers(parts):
+    fake = FakeClaude([
+        SimpleNamespace(stop_reason="tool_use", content=[
+            block("text", text="Checking."),
+            block("tool_use", id="t1", name="get_survival_odds", input={"query": "WIF"}),
+            block("tool_use", id="t2", name="check_wallet", input={"wallet": "bad"}),
+        ]),
+        SimpleNamespace(stop_reason="end_turn", content=[
+            block("text", text="Of 4,212 similar launches, 9% were alive at 90 days; 55% survive the next 7.")]),
+    ])
+    reply = agent_mod.Agent(client=fake, model="claude-opus-5-5").answer("should I buy WIF?")
+    assert reply.text.startswith("Of 4,212") and reply.unverified == [] and reply.is_stub
+
+    first = fake.requests[0]
+    assert first["model"] == "claude-opus-5-5" and {t["name"] for t in first["tools"]} == set(tools.HANDLERS)
+    results = fake.requests[1]["messages"][-1]["content"]
+    assert [r["tool_use_id"] for r in results] == ["t1", "t2"]          # all results in one user turn
+    assert json.loads(results[0]["content"])["cohort_size"] == 4212
+    assert results[1]["is_error"] is True and "Invalid arguments" in results[1]["content"]
+
+
+def test_agent_flags_invented_numbers(parts):
+    fake = FakeClaude([
+        SimpleNamespace(stop_reason="tool_use", content=[
+            block("tool_use", id="t1", name="get_survival_odds", input={"query": "WIF"})]),
+        SimpleNamespace(stop_reason="end_turn", content=[
+            block("text", text="21% were alive at day 30, and I'd guess 37% make it to a year.")]),
+    ])
+    reply = agent_mod.Agent(client=fake, model="m").answer("odds for WIF?")
+    assert reply.unverified == ["37"]
+
+
+def test_agent_handles_refusal():
+    fake = FakeClaude([SimpleNamespace(stop_reason="refusal", content=[])])
+    reply = agent_mod.Agent(client=fake, model="m").answer("x")
+    assert "can't help" in reply.text
+
+
+def test_unverified_numbers_matching_rules():
+    evidence = [{"alive_at": {"90": 0.093}, "cohort_size": 4212, "premium_usd": 215.0}, "insure $500"]
+    assert agent_mod.unverified_numbers("9.3% of 4,212; premium $215 for $500; 2 tips", evidence) == []
+    assert agent_mod.unverified_numbers("9% alive", evidence) == []          # rounded display of 9.3%
+    assert agent_mod.unverified_numbers("12.5% alive", evidence) == ["12.5"]
+    assert agent_mod.unverified_numbers("addr DezXAZ8z7Pnr", evidence) == []  # digits inside addresses ignored

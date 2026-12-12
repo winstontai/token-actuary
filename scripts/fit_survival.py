@@ -1,0 +1,311 @@
+"""Fit Kaplan-Meier survival tables from the raw pulls and write compact JSON to
+actuary/survival/tables/.
+
+    python scripts/fit_survival.py              # fit + write tables
+    python scripts/fit_survival.py --sensitivity  # also print death-rule sensitivity
+
+Inputs (from scripts/pull_*.py, cached under data/survival_raw/):
+  manifest.jsonl + ohlcv/ + info/      Solana launch cohort
+  listed/manifest.jsonl + listed/chart/  CoinGecko-listed coins cohort (optional)
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
+from lifelines import KaplanMeierFitter  # noqa: E402
+
+from actuary.survival import model as M  # noqa: E402
+from actuary.survival.rawstore import RAW_DIR  # noqa: E402
+
+TABLES = Path(__file__).resolve().parent.parent / "actuary" / "survival" / "tables"
+HORIZON = 365
+MIN_COHORT = 150
+REPORT_DAYS = [1, 3, 7, 14, 30, 60, 90, 180, 365]
+
+
+def file_date(p: Path):
+    return datetime.fromtimestamp(p.stat().st_mtime, timezone.utc).date()
+
+
+def load_solana(dead_volume=M.DEAD_VOLUME_USD, drawdown=M.RUG_DRAWDOWN, run_days=M.DEAD_RUN_DAYS,
+                with_features=True) -> pd.DataFrame:
+    rows = []
+    for line in (RAW_DIR / "manifest.jsonl").read_text(encoding="utf-8").splitlines():
+        r = json.loads(line)
+        if not r.get("ohlcv_ok"):
+            continue
+        p = RAW_DIR / "ohlcv" / f"{r['main_pool']}.json"
+        if not p.exists():
+            continue
+        born = M.parse_ts(r["pool_created_at"])
+        fetched = file_date(p)
+        ohlcv = json.loads(p.read_text(encoding="utf-8"))["data"]["attributes"]["ohlcv_list"]
+        s = M.daily_series(ohlcv, born, today=fetched)
+        lp = r.get("launchpad") or {}
+        grad = M.parse_ts(lp.get("completed_at")) if lp.get("completed") else None
+        alive_until = -1
+        if grad and r["main_pool"] != r["pool"]:
+            alive_until = (grad.date() - s.start).days  # curve phase traded in the other pool
+        dead = M.dead_days(s, alive_until, dead_volume, drawdown)
+        dur, died = M.lifetime(dead, run_days, complete_days=(fetched - s.start).days)
+        row = {"token": r["token"], "symbol": r.get("symbol"), "born": born, "day": r["day"],
+               "ever_live": not all(dead),
+               "duration": dur, "died": died, "obs_days": (fetched - s.start).days,
+               "revived": died and M.revived_after_death(dead, dur, run_days),
+               "peak_vol": max(s.vol) if s.vol else 0.0, "pool": r["main_pool"]}
+        if with_features:
+            row.update(M.early_features(s, r.get("dex"), r.get("launchpad"), born,
+                                        series_is_post_migration=alive_until >= 0))
+            row["n_pools"] = "1 pool" if (r.get("n_top_pools") or 0) <= 1 else "2+ pools"
+            row["graduated"] = bool(lp.get("completed"))
+            ip = RAW_DIR / "info" / f"{r['token']}.json"
+            attrs = json.loads(ip.read_text(encoding="utf-8"))["data"]["attributes"] if ip.exists() else None
+            row.update(M.snapshot_flags(attrs))
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def load_listed(dead_volume=M.DEAD_VOLUME_USD, drawdown=M.RUG_DRAWDOWN, run_days=M.DEAD_RUN_DAYS
+                ) -> pd.DataFrame:
+    man = RAW_DIR / "listed" / "manifest.jsonl"
+    if not man.exists():
+        return pd.DataFrame()
+    rows = []
+    for line in man.read_text(encoding="utf-8").splitlines():
+        r = json.loads(line)
+        p = RAW_DIR / "listed" / "chart" / f"{r['id']}.json"
+        if not p.exists():
+            continue
+        ch = json.loads(p.read_text(encoding="utf-8"))
+        prices, vols = ch.get("prices") or [], ch.get("total_volumes") or []
+        if not prices:
+            continue
+        # market_chart rows are [ms, value] oldest first; convert to ohlcv-like rows
+        # (one row per UTC day; total_volumes are rolling 24h values, keep the last per day)
+        vol_by = {int(t // 86400000): v for t, v in vols}
+        px_by = {int(t // 86400000): pr for t, pr in prices}
+        rows_o = [[d * 86400, None, None, None, px, vol_by.get(d, 0) or 0] for d, px in px_by.items()]
+        born = datetime.fromtimestamp(prices[0][0] / 1000, timezone.utc)
+        fetched = file_date(p)
+        s = M.daily_series(rows_o, born, today=fetched)
+        dead = M.dead_days(s, -1, dead_volume, drawdown)
+        dur, died = M.lifetime(dead, run_days, complete_days=(fetched - s.start).days)
+        rows.append({"id": r["id"], "status": r["status"], "born": born, "duration": dur, "died": died,
+                     "obs_days": (fetched - s.start).days})
+    return pd.DataFrame(rows)
+
+
+def km_table(df: pd.DataFrame, label: str, horizon: int = HORIZON) -> dict:
+    kmf = KaplanMeierFitter().fit(df["duration"], df["died"])
+    grid = np.arange(0, horizon + 1)
+    S = kmf.survival_function_at_times(grid).to_numpy()
+    med = kmf.median_survival_time_
+    max_t = int(df["duration"].max())
+    return {
+        "label": label, "n": int(len(df)), "deaths": int(df["died"].sum()),
+        "censored": int((~df["died"]).sum()),
+        "median_days": None if not np.isfinite(med) else float(med),
+        "alive_at": {str(d): round(float(S[d]), 4) for d in REPORT_DAYS + [730, 1095, 1825] if d <= horizon},
+        "max_followup_days": max_t,
+        "S": [round(float(x), 4) for x in S],
+    }
+
+
+def fit_solana(df: pd.DataFrame) -> dict:
+    cohorts: dict[str, dict] = {}
+    n_all = len(df)
+    cohorts["all"] = km_table(df, f"Solana launches, last 365 days (n={n_all:,})")
+
+    def add(key: str, sub: pd.DataFrame, label: str) -> None:
+        if len(sub) >= MIN_COHORT:
+            cohorts[key] = km_table(sub, label)
+
+    for col, name in [("venue", "launched on"), ("vol_bucket", "first-3-day volume"),
+                      ("price_bucket", "first-3-day price"), ("n_pools", "pools now")]:
+        for v, sub in df.groupby(col):
+            add(f"{col}={v}", sub, f"Solana launches, {name} {v}")
+    for (ven, vb), sub in df.groupby(["venue", "vol_bucket"]):
+        add(f"venue={ven}|vol_bucket={vb}", sub, f"Solana launches on {ven} with {vb} first-3-day volume")
+    for (vb, pb), sub in df.groupby(["vol_bucket", "price_bucket"]):
+        add(f"vol_bucket={vb}|price_bucket={pb}", sub,
+            f"Solana launches with {vb} first-3-day volume, price {pb} over those days")
+
+    # snapshot hazard flags: ratio of 90-day survival with vs without the flag,
+    # computed within tokens that had real volume in their first 3 days
+    # (so the corpse-state of never-traded tokens does not drive the comparison)
+    base = df[df["vol3"] >= 10_000]
+    flags = {}
+    for flag, desc in [("mint_live", "mint authority still live"),
+                       ("freeze_live", "freeze authority still live"),
+                       ("has_socials", "has website/socials"),
+                       ("top10_over50", "top-10 holders own >50%")]:
+        b = base.assign(top10_over50=base["top10_pct"] > 50) if flag == "top10_over50" else base
+        yes, no = b[b[flag] == True], b[b[flag] == False]  # noqa: E712
+        if len(yes) < 30 or len(no) < 30:
+            flags[flag] = {"desc": desc, "n_with": int(len(yes)), "n_without": int(len(no)), "ratio_90": None}
+            continue
+        sy, sn = km_table(yes, desc, 90)["alive_at"], km_table(no, desc, 90)["alive_at"]
+        flags[flag] = {"desc": desc, "n_with": int(len(yes)), "n_without": int(len(no)),
+                       "alive30_with": sy["30"], "alive30_without": sn["30"],
+                       "alive90_with": sy["90"], "alive90_without": sn["90"],
+                       "ratio_90": round(sy["90"] / sn["90"], 3) if sn["90"] else None}
+    return {"cohorts": cohorts, "hazard_flags": flags}
+
+
+def sensitivity(df_loader) -> list[dict]:
+    out = []
+    for dv in (100, 1000, 5000):
+        for dd in (0.95, 0.99):
+            for rd in (7, 14):
+                d = df_loader(dv, dd, rd, with_features=False)
+                t = km_table(d, "")
+                out.append({"dead_volume": dv, "drawdown": dd, "run_days": rd, "median": t["median_days"],
+                            **{f"S{k}": t["alive_at"][k] for k in ("7", "30", "90", "365")}})
+    return out
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--sensitivity", action="store_true")
+    args = ap.parse_args()
+    TABLES.mkdir(parents=True, exist_ok=True)
+
+    df = load_solana()
+    print(f"solana tokens: {len(df)}, died {df['died'].mean():.1%}, revived after death "
+          f"{df['revived'].sum()} ({df['revived'].sum() / max(df['died'].sum(), 1):.1%} of deaths)")
+    sol = fit_solana(df)
+    meta = {
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "death_rule": {"dead_volume_usd": M.DEAD_VOLUME_USD, "rug_drawdown": M.RUG_DRAWDOWN,
+                       "dead_run_days": M.DEAD_RUN_DAYS,
+                       "text": (f"dead = first day of {M.DEAD_RUN_DAYS}+ consecutive days with volume "
+                                f"< ${M.DEAD_VOLUME_USD:,.0f} or price down >= {M.RUG_DRAWDOWN:.0%} from peak")},
+        "sample": ("Random 1-hour launch slices from GeckoTerminal megafilter (sorted by creation, "
+                   "no liquidity floor), 2 per day for 365 days; tokens whose first pool predates the "
+                   "slice dropped"),
+        "n_tokens": int(len(df)), "n_deaths": int(df["died"].sum()), "n_revived": int(df["revived"].sum()),
+        "launch_range": [df["born"].min().isoformat(), df["born"].max().isoformat()],
+        "min_cohort": MIN_COHORT,
+        "api_source": "coingecko-api:/onchain/pools/megafilter?networks=solana",
+    }
+    if args.sensitivity:
+        meta["sensitivity"] = sensitivity(load_solana)
+        for r in meta["sensitivity"]:
+            print(r)
+    live = df[df["ever_live"]]
+    meta["ever_live_share"] = round(float(df["ever_live"].mean()), 4)
+    meta["ever_live"] = km_table(live, "tokens with at least one $1k+ day")
+    meta["ever_live"].pop("S")
+    df["band"] = pd.cut(df["day"], [0, 29, 89, 179, 366], labels=["<30d ago", "30-89d ago", "90-179d ago", "180-365d ago"])
+    meta["by_launch_band"] = {}
+    for b, sub in df.groupby("band", observed=True):
+        t = km_table(sub, str(b))
+        meta["by_launch_band"][str(b)] = {"n": t["n"], "alive_at": t["alive_at"], "median_days": t["median_days"]}
+    (TABLES / "solana.json").write_text(json.dumps({"meta": meta, **sol}, separators=(",", ":")),
+                                        encoding="utf-8")
+    for k, c in sol["cohorts"].items():
+        print(f"{k:55s} n={c['n']:5d} median={c['median_days']} 30d={c['alive_at']['30']} "
+              f"90d={c['alive_at']['90']} 180d={c['alive_at']['180']}")
+    print(json.dumps(sol["hazard_flags"], indent=1))
+
+    ldf = load_listed()
+    if len(ldf):
+        listed = {"meta": {"generated_at": meta["generated_at"], "death_rule": meta["death_rule"],
+                           "n_tokens": int(len(ldf)),
+                           "sample": "Random sample of CoinGecko coins (active and inactive, at population ratio), daily market_chart days=max",
+                           "api_source": "coingecko-api:/coins/{id}/market_chart?days=max"},
+                  "cohorts": {"all": km_table(ldf, f"coins ever listed on CoinGecko (n={len(ldf):,})", 3650)}}
+        (TABLES / "listed.json").write_text(json.dumps(listed, separators=(",", ":")), encoding="utf-8")
+        c = listed["cohorts"]["all"]
+        print("listed:", c["n"], c["median_days"], c["alive_at"])
+    else:
+        listed = None
+    write_findings(meta, sol, listed)
+
+
+def _pct(x) -> str:
+    return "n/a" if x is None else f"{100 * x:.1f}%"
+
+
+def write_findings(meta: dict, sol: dict, listed: dict | None) -> None:
+    co = sol["cohorts"]
+    a = co["all"]
+    L = []
+    w = L.append
+    w("# Survival findings: Solana token launches (generated by scripts/fit_survival.py)\n")
+    w(f"Fitted {meta['generated_at'][:10]} on **{meta['n_tokens']:,} Solana tokens** launched "
+      f"{meta['launch_range'][0][:10]} to {meta['launch_range'][1][:10]}. Kaplan-Meier, right-censored.\n")
+    w("## Headline\n")
+    w(f"- **Median Solana launch lives {a['median_days']:.0f} day(s).** "
+      f"{_pct(1 - meta['ever_live_share'])} never had a single day with $1k+ of volume.")
+    w(f"- Alive at 7 days: **{_pct(a['alive_at']['7'])}**; 30 days: **{_pct(a['alive_at']['30'])}**; "
+      f"90 days: **{_pct(a['alive_at']['90'])}**; 180 days: {_pct(a['alive_at']['180'])}; "
+      f"365 days: {_pct(a['alive_at']['365'])}.")
+    el = meta["ever_live"]
+    w(f"- Among tokens that had at least one $1k+ day (n={el['n']:,}): median life "
+      f"{el['median_days']} days, {_pct(el['alive_at']['30'])} alive at 30 days, "
+      f"{_pct(el['alive_at']['90'])} at 90 days.")
+    w(f"- Deaths observed: {meta['n_deaths']:,}; only {meta['n_revived']} of them "
+      f"({_pct(meta['n_revived'] / max(meta['n_deaths'], 1))}) traded again for 3+ days after dying.")
+    if listed:
+        lc = listed["cohorts"]["all"]
+        w(f"- Coins ever listed on CoinGecko (n={lc['n']:,}, all chains): median life "
+          f"{lc['median_days']:.0f} days; alive at 1 year {_pct(lc['alive_at'].get('365'))}, "
+          f"2 years {_pct(lc['alive_at'].get('730'))}, 5 years {_pct(lc['alive_at'].get('1825'))}.")
+    w("\n## Death rule\n")
+    w(f"{meta['death_rule']['text']}. Peak price only counts days with $1k+ volume (dust trades on "
+      "dead pools print absurd prices). Missing daily candles = $0 volume. Never-live tokens die on launch "
+      "day. Tokens still alive, or in a dead run shorter than 7 days at the end of the data, are "
+      "right-censored at their last live day. For pump.fun graduates the bonding-curve phase counts as alive.\n")
+    if meta.get("sensitivity"):
+        w("Sensitivity of the all-launch curve to the rule (volume floor / drawdown / run length):\n")
+        w("| $ floor | drawdown | run days | median | 7d | 30d | 90d | 365d |")
+        w("|---|---|---|---|---|---|---|---|")
+        for r in meta["sensitivity"]:
+            w(f"| {r['dead_volume']:,} | {r['drawdown']:.0%} | {r['run_days']} | {r['median']} | "
+              f"{_pct(r['S7'])} | {_pct(r['S30'])} | {_pct(r['S90'])} | {_pct(r['S365'])} |")
+        w("")
+    w("## Survival by launch trait (known by day 3)\n")
+    w("| cohort | n | median days | 7d | 30d | 90d | 180d |")
+    w("|---|---|---|---|---|---|---|")
+    for k, c in sorted(co.items(), key=lambda kv: (kv[0].count("|"), kv[0])):
+        if k == "all" or k.startswith("n_pools"):
+            continue
+        w(f"| {k.replace('|', ' & ')} | {c['n']:,} | {c['median_days']} | {_pct(c['alive_at']['7'])} | "
+          f"{_pct(c['alive_at']['30'])} | {_pct(c['alive_at']['90'])} | {_pct(c['alive_at']['180'])} |")
+    w("\n## Snapshot flags (current state, NOT at launch)\n")
+    w("Among tokens with $10k+ first-3-day volume. These flags are read today, so for dead tokens "
+      "they describe the corpse (e.g. holders concentrate after everyone else sold). Treat as context, not cause.\n")
+    w("| flag | n with | n without | 90d alive with | 90d alive without | ratio |")
+    w("|---|---|---|---|---|---|")
+    for k, h in sol["hazard_flags"].items():
+        w(f"| {h['desc']} | {h['n_with']} | {h['n_without']} | {_pct(h.get('alive90_with'))} | "
+          f"{_pct(h.get('alive90_without'))} | {h.get('ratio_90') or 'too few'} |")
+    w("\n## Sampling and caveats\n")
+    w(f"- {meta['sample']}.")
+    w("- GeckoTerminal's megafilter index is much denser for the last ~30 days (thousands of pools/hour, "
+      "including every pump.fun bonding curve) than for older days (tens/hour), so older launch days are "
+      "a thinner and possibly survivor-tilted sample. Survival by launch-age band:\n")
+    w("| launched | n | median | 7d | 30d | 90d |")
+    w("|---|---|---|---|---|---|")
+    for b, t in meta["by_launch_band"].items():
+        w(f"| {b} | {t['n']:,} | {t['median_days']} | {_pct(t['alive_at']['7'])} | "
+          f"{_pct(t['alive_at']['30'])} | {_pct(t['alive_at']['90'])} |")
+    w("- One hour slice can be dominated by a single serial deployer (e.g. a batch of wash-traded rugs with "
+      "$1M+ launch-day volume that die next day), which is why the >$1M volume bucket is not the safest.")
+    w("- Volume is the main pool's (largest-liquidity pool), not all venues.")
+    w("- `cohort_size` is the number of historical tokens in the matched bucket; buckets under "
+      f"{meta['min_cohort']} tokens fall back to a broader bucket.")
+    (TABLES.parent / "FINDINGS.md").write_text("\n".join(L) + "\n", encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()

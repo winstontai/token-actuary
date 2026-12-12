@@ -1,0 +1,353 @@
+"""Tool layer shared by the MCP server and the Telegram bot's Claude loop.
+
+Each tool exists twice:
+  * a "core" function returning contract dataclasses (used by the Telegram commands
+    so they can render rich HTML), and
+  * a tool handler returning a JSON-friendly dict (`contracts.to_dict`) for MCP
+    clients and for Claude's tool-use loop.
+
+Only the public part APIs are called here: dd.resolve_token, dd.build_memo,
+survival.get_survival_odds, survival.quote_insurance, moves.detect_moves,
+moves.explain_move, watcher.get_holdings, watcher.check_wallet. The one extra
+data call is CoinGecko's onchain token price for `price_check`, made through the
+shared `cg.get` client.
+"""
+from __future__ import annotations
+
+import logging
+import re
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from .. import cg, dd, moves, survival, watcher
+from ..contracts import (DDMemo, ExitWarning, Holding, InsuranceQuote, MoveNote,
+                         Source, SurvivalOdds, TokenRef, to_dict)
+
+log = logging.getLogger(__name__)
+
+
+class ToolInputError(ValueError):
+    """Bad arguments from a caller (shown to the caller as-is)."""
+
+
+# --------------------------------------------------------------------------- helpers
+
+def pct(p: float | None) -> str:
+    """0.093 -> '9.3%', 0.21 -> '21%', 0.004 -> '0.4%'."""
+    if p is None:
+        return "n/a"
+    v = p * 100
+    if v == 0 or abs(v) >= 10:
+        return f"{v:.0f}%"
+    return f"{v:.1f}%"
+
+
+def usd(x: float | None) -> str:
+    if x is None:
+        return "n/a"
+    if abs(x) >= 1:
+        return f"${x:,.2f}"
+    return f"${x:.6g}"
+
+
+def _clean_query(query: str) -> str:
+    q = (query or "").strip()
+    if not q:
+        raise ToolInputError("query is empty: pass a ticker, CoinGecko id or contract address.")
+    if len(q) > 120:
+        raise ToolInputError("query is too long.")
+    return q
+
+
+def _clean_network(network: str | None) -> str | None:
+    n = (network or "").strip().lower()
+    if not n:
+        return None
+    if not re.fullmatch(r"[a-z0-9_-]{2,40}", n):
+        raise ToolInputError(f"network {network!r} is not a GeckoTerminal network id (e.g. 'solana', 'eth', 'base').")
+    return n
+
+
+_WALLET_RE = re.compile(r"^(0x[0-9a-fA-F]{40}|[1-9A-HJ-NP-Za-km-z]{32,44})$")
+
+
+def clean_wallet(wallet: str) -> str:
+    w = (wallet or "").strip()
+    if not _WALLET_RE.match(w):
+        raise ToolInputError("wallet must be a Solana address (base58, 32-44 chars) or an EVM 0x address.")
+    return w
+
+
+def resolve(query: str, network: str | None = None) -> TokenRef:
+    return dd.resolve_token(_clean_query(query), _clean_network(network))
+
+
+# --------------------------------------------------------------------------- core (dataclasses)
+
+def odds_for(query: str, network: str | None = None) -> SurvivalOdds:
+    return survival.get_survival_odds(resolve(query, network))
+
+
+def memo_for(query: str, network: str | None = None) -> DDMemo:
+    return dd.build_memo(_clean_query(query), _clean_network(network))
+
+
+def quote_for(query: str, coverage_usd: float, days: int = 30, network: str | None = None) -> InsuranceQuote:
+    try:
+        coverage = float(coverage_usd)
+        d = int(days)
+    except (TypeError, ValueError):
+        raise ToolInputError("coverage_usd must be a number and days a whole number.") from None
+    if not 0 < coverage <= 10_000_000:
+        raise ToolInputError("coverage_usd must be between 0 and 10,000,000.")
+    if not 1 <= d <= 365:
+        raise ToolInputError("days must be between 1 and 365.")
+    return survival.quote_insurance(resolve(query, network), coverage, d)
+
+
+def move_for(query: str, network: str | None = None, threshold_pct: float = 0.0) -> tuple[TokenRef, MoveNote | None]:
+    """Biggest recent move for one token, explained. (token, None) when nothing moved."""
+    token = resolve(query, network)
+    events = moves.detect_moves([token], threshold_pct=float(threshold_pct))
+    if not events:
+        return token, None
+    event = max(events, key=lambda e: abs(e.pct_change))
+    return token, moves.explain_move(event)
+
+
+@dataclass
+class WalletReport:
+    wallet: str
+    network: str
+    holdings: list[Holding]
+    warnings: list[ExitWarning]
+
+    @property
+    def is_stub(self) -> bool:
+        return any(w.is_stub for w in self.warnings)
+
+
+def wallet_report(wallet: str, network: str = "solana") -> WalletReport:
+    w = clean_wallet(wallet)
+    n = _clean_network(network) or "solana"
+    return WalletReport(w, n, watcher.get_holdings(w, n), watcher.check_wallet(w, n))
+
+
+@dataclass
+class PriceVerdict:
+    token: TokenRef
+    quoted_price_usd: float
+    market_price_usd: float | None
+    deviation_pct: float | None        # +3.2 means the quote is 3.2% above market
+    verdict: str                       # "allow" | "warn" | "block"
+    reason: str
+    warn_pct: float
+    block_pct: float
+    sources: list[Source] = field(default_factory=list)
+    is_stub: bool = False
+
+
+def onchain_price(token: TokenRef) -> tuple[float | None, Source | None]:
+    """CoinGecko onchain (GeckoTerminal) USD price, falling back to /simple/price for listed coins."""
+    try:
+        data = cg.get(f"/onchain/simple/networks/{token.network}/token_price/{token.address}")
+        prices = (data.get("data") or {}).get("attributes", {}).get("token_prices") or {}
+        for addr, value in prices.items():
+            if addr.lower() == token.address.lower() and value not in (None, ""):
+                return float(value), Source("CoinGecko onchain price", cg.token_page(token.network, token.address))
+    except Exception as exc:  # missing key, 404 for unknown token, network error
+        log.info("onchain price lookup failed for %s/%s: %s", token.network, token.address, exc)
+    if token.coingecko_id:
+        try:
+            data = cg.get("/simple/price", {"ids": token.coingecko_id, "vs_currencies": "usd"})
+            value = (data.get(token.coingecko_id) or {}).get("usd")
+            if value is not None:
+                return float(value), Source("CoinGecko price", cg.coin_page(token.coingecko_id))
+        except Exception as exc:
+            log.info("simple price lookup failed for %s: %s", token.coingecko_id, exc)
+    return None, None
+
+
+def price_verdict(query: str, quoted_price_usd: float, network: str | None = None,
+                  warn_pct: float = 2.0, block_pct: float = 8.0) -> PriceVerdict:
+    try:
+        quoted = float(quoted_price_usd)
+    except (TypeError, ValueError):
+        raise ToolInputError("quoted_price_usd must be a number.") from None
+    if quoted <= 0:
+        raise ToolInputError("quoted_price_usd must be positive.")
+    if not 0 < warn_pct < block_pct:
+        raise ToolInputError("need 0 < warn_pct < block_pct.")
+    token = resolve(query, network)
+    market, source = onchain_price(token)
+    if market is None or market <= 0:
+        return PriceVerdict(token, quoted, None, None, "warn",
+                            "CoinGecko has no onchain price for this token, so the quote cannot be checked. "
+                            "Treat it as unverified.", warn_pct, block_pct)
+    dev = (quoted - market) / market * 100
+    side = "above" if dev > 0 else "below"
+    base = f"Quote {usd(quoted)} is {abs(dev):.1f}% {side} the CoinGecko onchain price {usd(market)}"
+    if abs(dev) <= warn_pct:
+        verdict, reason = "allow", f"{base}: within {warn_pct:g}%."
+    elif abs(dev) <= block_pct:
+        verdict, reason = "warn", (f"{base}: more than {warn_pct:g}%. "
+                                   + ("Expect slippage or a thin pool." if dev > 0 else "The quote may be stale."))
+    else:
+        verdict, reason = "block", (f"{base}: more than {block_pct:g}%. "
+                                    + ("You would overpay badly; check the pool and route."
+                                       if dev > 0 else "Far below market: likely a stale, spoofed or wrong-token quote."))
+    return PriceVerdict(token, quoted, market, round(dev, 2), verdict, reason, warn_pct, block_pct,
+                        sources=[source] if source else [])
+
+
+# --------------------------------------------------------------------------- tool handlers (dicts)
+
+def _with_stub(d: dict, is_stub: bool) -> dict:
+    d.setdefault("is_stub", bool(is_stub))
+    return d
+
+
+def get_survival_odds(query: str, network: str | None = None) -> dict:
+    o = odds_for(query, network)
+    d = to_dict(o)
+    d["display"] = {
+        "alive_at": {f"day {k}": pct(v) for k, v in sorted(o.alive_at.items())},
+        "conditional_alive": {f"next {k} days": pct(v) for k, v in sorted(o.conditional_alive.items())},
+    }
+    return d
+
+
+def due_diligence(query: str, network: str | None = None) -> dict:
+    return to_dict(memo_for(query, network))
+
+
+def explain_move(query: str, network: str | None = None, threshold_pct: float = 0.0) -> dict:
+    token, note = move_for(query, network, threshold_pct)
+    if note is None:
+        return {"token": to_dict(token), "moved": False, "is_stub": False,
+                "message": f"No move of at least {threshold_pct:g}% in the 1h/6h/24h windows."}
+    d = to_dict(note)
+    d["moved"] = True
+    return d
+
+
+def insurance_quote(query: str, coverage_usd: float, days: int = 30, network: str | None = None) -> dict:
+    q = quote_for(query, coverage_usd, days, network)
+    d = to_dict(q)
+    d["display"] = {"death_prob": pct(q.death_prob), "premium": usd(q.premium_usd),
+                    "coverage": usd(q.coverage_usd)}
+    return d
+
+
+def check_wallet(wallet: str, network: str = "solana") -> dict:
+    r = wallet_report(wallet, network)
+    return {"wallet": r.wallet, "network": r.network,
+            "holdings": [to_dict(h) for h in r.holdings],
+            "warnings": [to_dict(w) for w in r.warnings],
+            "is_stub": r.is_stub}
+
+
+def price_check(query: str, quoted_price_usd: float, network: str | None = None,
+                warn_pct: float = 2.0, block_pct: float = 8.0) -> dict:
+    return to_dict(price_verdict(query, quoted_price_usd, network, warn_pct, block_pct))
+
+
+# --------------------------------------------------------------------------- registry
+
+_Q = "Token: ticker (e.g. 'WIF'), CoinGecko id (e.g. 'dogwifcoin') or contract/mint address."
+_N = "GeckoTerminal network id such as 'solana', 'eth', 'base', 'bsc'. Optional; omit to auto-detect."
+
+DESCRIPTIONS: dict[str, str] = {
+    "get_survival_odds": (
+        "Actuarial survival odds for a crypto token, from historical launch statistics. Returns the matched "
+        "cohort of similar past launches (cohort_label, cohort_size), the share still alive at day 30/90/180 "
+        "(alive_at, as fractions 0-1), median lifespan, this token's age in days, the chance it survives the "
+        "next 7/30 days given it is alive today (conditional_alive), hazard flags such as a live mint "
+        "authority, and source links. `display` holds the same odds pre-formatted as percentages. Use it "
+        "whenever someone asks if a long-tail token is safe, will last, or is worth buying or holding."),
+    "due_diligence": (
+        "Full due-diligence memo for a token: holder concentration, authorities, liquidity, socials and "
+        "other facts (each with a source link), plus its survival odds and a default insurance quote. "
+        "`markdown` is a ready-to-show memo. Use for 'should I buy X?', 'is X a rug?', 'tell me about X'."),
+    "explain_move": (
+        "Explains a token's most recent big price move (1h/6h/24h window): percent change, price, the "
+        "drivers found (category moves, new pools, large trades, news) with sources, and what the "
+        "survival model says after a move like this. Returns moved=false if nothing moved at least "
+        "threshold_pct. Use for 'why did X pump/dump?'."),
+    "insurance_quote": (
+        "Prices hypothetical insurance against a token dying: the probability it dies within `days` "
+        "(death_prob, 0-1) from the survival model and the premium in USD to cover `coverage_usd`. "
+        "Use it to express risk in dollars ('what would it cost to insure $500 of X for 30 days?')."),
+    "check_wallet": (
+        "Checks a wallet's token holdings and returns exit warnings (severity watch/warn/exit, reason, "
+        "probability each token dies within N days) for holdings whose survival odds are poor. Use when "
+        "someone shares a wallet address or asks what they should sell."),
+    "price_check": (
+        "Pre-trade sanity check for a swap quote. Compares the quoted USD price per token with CoinGecko's "
+        "onchain price and returns verdict allow (within warn_pct, default 2%), warn (within block_pct, "
+        "default 8%) or block (beyond it, or quote far below market), with deviation_pct and a reason. "
+        "Agents should call this before executing a swap and refuse on 'block'."),
+}
+
+PARAM_DOCS: dict[str, str] = {
+    "query": _Q,
+    "network": _N,
+    "threshold_pct": "Minimum absolute move in percent to count (default 0 = biggest move whatever its size).",
+    "coverage_usd": "Amount to insure in USD, e.g. 1000.",
+    "days": "Coverage period in days, 1-365 (default 30).",
+    "wallet": "Wallet address: Solana base58 or EVM 0x address.",
+    "wallet_network": "Network of the wallet (default 'solana').",
+    "quoted_price_usd": "The swap quote's effective USD price per token (amount paid in USD / tokens received).",
+    "warn_pct": "Deviation in percent above which the verdict is 'warn' (default 2).",
+    "block_pct": "Deviation in percent above which the verdict is 'block' (default 8).",
+}
+
+
+def _s(t: str, key: str | None = None, **kw) -> dict:
+    return {"type": t, "description": PARAM_DOCS[key], **kw}
+
+
+INPUT_SCHEMAS: dict[str, dict] = {
+    "get_survival_odds": {"type": "object", "properties": {"query": _s("string", "query"), "network": _s("string", "network")},
+                          "required": ["query"]},
+    "due_diligence": {"type": "object", "properties": {"query": _s("string", "query"), "network": _s("string", "network")},
+                      "required": ["query"]},
+    "explain_move": {"type": "object", "properties": {"query": _s("string", "query"), "network": _s("string", "network"),
+                                                      "threshold_pct": _s("number", "threshold_pct")},
+                     "required": ["query"]},
+    "insurance_quote": {"type": "object", "properties": {"query": _s("string", "query"), "coverage_usd": _s("number", "coverage_usd"),
+                                                         "days": _s("integer", "days"), "network": _s("string", "network")},
+                        "required": ["query", "coverage_usd"]},
+    "check_wallet": {"type": "object", "properties": {"wallet": _s("string", "wallet"), "network": _s("string", "wallet_network")},
+                     "required": ["wallet"]},
+    "price_check": {"type": "object", "properties": {"query": _s("string", "query"), "quoted_price_usd": _s("number", "quoted_price_usd"),
+                                                     "network": _s("string", "network"), "warn_pct": _s("number", "warn_pct"),
+                                                     "block_pct": _s("number", "block_pct")},
+                    "required": ["query", "quoted_price_usd"]},
+}
+
+HANDLERS: dict[str, Callable[..., dict]] = {
+    "get_survival_odds": get_survival_odds,
+    "due_diligence": due_diligence,
+    "explain_move": explain_move,
+    "insurance_quote": insurance_quote,
+    "check_wallet": check_wallet,
+    "price_check": price_check,
+}
+
+
+def anthropic_tools() -> list[dict]:
+    """Tool definitions in Claude Messages API format (same tools as the MCP server)."""
+    return [{"name": n, "description": DESCRIPTIONS[n], "input_schema": INPUT_SCHEMAS[n]} for n in HANDLERS]
+
+
+def run_tool(name: str, args: dict[str, Any] | None) -> dict:
+    """Dispatch a tool call by name. Unknown argument names are dropped."""
+    if name not in HANDLERS:
+        raise ToolInputError(f"unknown tool {name!r}")
+    allowed = INPUT_SCHEMAS[name]["properties"].keys()
+    kwargs = {k: v for k, v in (args or {}).items() if k in allowed and v is not None}
+    missing = [k for k in INPUT_SCHEMAS[name]["required"] if k not in kwargs]
+    if missing:
+        raise ToolInputError(f"missing argument(s): {', '.join(missing)}")
+    return HANDLERS[name](**kwargs)
