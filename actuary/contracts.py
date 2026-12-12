@@ -1,0 +1,125 @@
+"""Shared data contracts between the parts of Token Actuary.
+
+Every part (survival, dd, moves, watcher, interfaces) exchanges ONLY these types.
+Changing a field here affects every other part: add optional fields with defaults,
+never rename or remove one without coordinating.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field, asdict
+from datetime import datetime, timezone
+from typing import Literal
+
+
+def now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+@dataclass
+class Source:
+    """Where a number came from. `url` should be a public page a judge can click
+    (coingecko.com / geckoterminal.com), or the API path if no page exists."""
+    label: str
+    url: str
+
+
+@dataclass
+class Fact:
+    label: str          # "Top-10 holder share"
+    value: str          # "62.4%"
+    source: Source
+
+
+@dataclass
+class TokenRef:
+    network: str                      # GeckoTerminal network id, e.g. "solana"
+    address: str                      # token contract / mint address
+    symbol: str | None = None
+    name: str | None = None
+    coingecko_id: str | None = None   # set when the token is listed on CoinGecko
+
+
+@dataclass
+class SurvivalOdds:
+    token: TokenRef
+    cohort_label: str                 # human description of the matched cohort
+    cohort_size: int                  # how many historical tokens are in it
+    alive_at: dict[int, float]        # {30: 0.21, 90: 0.09, 180: 0.04}  P(alive at day N from launch)
+    median_lifespan_days: float | None
+    age_days: float                   # this token's current age
+    conditional_alive: dict[int, float]  # P(still alive N more days | alive today), e.g. {7: .8, 30: .4}
+    hazard_flags: list[str] = field(default_factory=list)  # "mint authority live (halves odds)"
+    sources: list[Source] = field(default_factory=list)
+    is_stub: bool = False
+
+
+@dataclass
+class InsuranceQuote:
+    token: TokenRef
+    coverage_usd: float
+    days: int
+    death_prob: float                 # P(token dies within `days`)
+    premium_usd: float
+    explanation: str
+    is_stub: bool = False
+
+
+@dataclass
+class DDMemo:
+    token: TokenRef
+    markdown: str                     # Telegram-ready memo; every figure links to a Source
+    facts: list[Fact]
+    survival: SurvivalOdds | None
+    quote: InsuranceQuote | None
+    generated_at: datetime = field(default_factory=now_utc)
+    is_stub: bool = False
+
+
+@dataclass
+class MoveEvent:
+    token: TokenRef
+    pct_change: float                 # +42.0 means +42%
+    window: Literal["1h", "6h", "24h"]
+    price_usd: float
+    detected_at: datetime = field(default_factory=now_utc)
+
+
+@dataclass
+class MoveNote:
+    event: MoveEvent
+    markdown: str                     # Telegram-ready "why did it move" note
+    drivers: list[Fact]               # category move, new pools, big trades, Coin Insights...
+    survival_context: str | None      # what the survival model says after this move
+    sources: list[Source] = field(default_factory=list)
+    is_stub: bool = False
+
+
+@dataclass
+class Holding:
+    token: TokenRef
+    amount: float
+    value_usd: float | None
+
+
+@dataclass
+class ExitWarning:
+    token: TokenRef
+    wallet: str
+    severity: Literal["watch", "warn", "exit"]
+    reason: str
+    prob_dead_within: dict[int, float]   # {7: 0.81}
+    sources: list[Source] = field(default_factory=list)
+    is_stub: bool = False
+
+
+def to_dict(obj) -> dict:
+    """JSON-friendly dict for MCP tool results and logs."""
+    def conv(v):
+        if isinstance(v, datetime):
+            return v.isoformat()
+        if isinstance(v, dict):
+            return {str(k): conv(x) for k, x in v.items()}
+        if isinstance(v, list):
+            return [conv(x) for x in v]
+        return v
+    return conv(asdict(obj))
