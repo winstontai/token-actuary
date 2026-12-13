@@ -41,7 +41,7 @@ from ..moves._common import (cget, fmt_age, fmt_pct, fmt_pct_prob, fmt_usd, hour
                              write_json)
 from . import rpc
 
-MIN_VALUE_USD = 1.0
+MIN_VALUE_USD = 10.0      # smaller (or unpriced) holdings are dust: not shown, checked or alerted on
 MAX_CHECKED = 15
 MAX_PRICED_MINTS = 300
 
@@ -130,6 +130,10 @@ def get_holdings(wallet: str, network: str = "solana") -> list[Holding]:
                                 amount=balances[m], value_usd=None if price is None else balances[m] * price))
     holdings.sort(key=lambda h: -(h.value_usd if h.value_usd is not None else -1.0))
     return holdings
+
+
+def is_dust(h: Holding) -> bool:
+    return h.value_usd is None or h.value_usd < MIN_VALUE_USD
 
 
 # ---------------------------------------------------------------- pattern
@@ -276,11 +280,11 @@ def check_holding(wallet: str, h: Holding) -> ExitWarning:
 
 def check_wallet(wallet: str, network: str = "solana") -> list[ExitWarning]:
     holdings = get_holdings(wallet, network)
-    todo = [h for h in holdings if h.value_usd is not None and h.value_usd >= MIN_VALUE_USD
+    todo = [h for h in holdings if not is_dust(h)
             and h.token.address not in EXCLUDED][:MAX_CHECKED]
     warnings = [check_holding(wallet, h) for h in todo]
     warnings.sort(key=lambda w: SEVERITY_ORDER[w.severity])
     return warnings
 
 
-__all__ = ["get_holdings", "check_wallet"]
+__all__ = ["get_holdings", "check_wallet", "is_dust", "MIN_VALUE_USD"]

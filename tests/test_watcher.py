@@ -74,6 +74,7 @@ def wallet(monkeypatch, tmp_path):
     monkeypatch.setattr(cg, "get", fake_get)
     monkeypatch.setattr(rpc, "call", fake_rpc)
     monkeypatch.setattr(watcher, "LIQ_PATH", tmp_path / "liquidity.json")
+    monkeypatch.setattr(watcher, "MIN_VALUE_USD", 1.0)   # the recorded wallet's test tokens are worth a few dollars
     monkeypatch.setattr(survival, "get_survival_odds", _odds())
     _common.clear_cache()
     yield raw["wallet"]
@@ -161,3 +162,11 @@ def test_collapsed_token_warns_without_fake_probabilities(wallet, monkeypatch):
     assert by[GODS].severity == "warn" and by[GODS].prob_dead_within == {}
     assert "past loss" in by[GODS].reason and "dead within" not in by[GODS].reason
     assert watcher.assess(None, None, {"liquidity_usd": 500.0}, True)[0] == "exit"   # other triggers still work
+
+
+def test_check_wallet_skips_holdings_under_ten_dollars(wallet, monkeypatch):
+    monkeypatch.setattr(watcher, "MIN_VALUE_USD", 10.0)
+    value = {h.token.address: h.value_usd for h in watcher.get_holdings(wallet)}
+    checked = [w.token.address for w in watcher.check_wallet(wallet)]
+    assert GODS in checked and SPCX not in checked
+    assert all(value[a] >= 10 for a in checked)

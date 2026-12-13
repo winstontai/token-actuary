@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 from html import escape
 
-from .. import cg
+from .. import cg, watcher
 from ..contracts import (DDMemo, ExitWarning, Holding, InsuranceQuote, MoveNote, Source,
                          SurvivalOdds, TokenRef, survival_chance)
 from .tools import PriceVerdict, WalletReport, pct, usd
@@ -206,7 +206,10 @@ def render_wallet(r: WalletReport) -> str:
         if len(r.holdings) > 25:
             lines.append(f"… and {len(r.holdings) - 25} more")
     else:
-        lines.append("No token holdings found.")
+        lines.append("No token holdings found." if not r.hidden else "Nothing here is worth watching.")
+    if r.hidden:
+        lines.append(f"<i>Ignoring {r.hidden} holding{'s' if r.hidden != 1 else ''} under "
+                     f"${watcher.MIN_VALUE_USD:g} or with no price.</i>")
     if r.warnings:
         lines.append("")
         lines += [render_warning(w) for w in r.warnings]

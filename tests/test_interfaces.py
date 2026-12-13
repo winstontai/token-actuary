@@ -525,3 +525,17 @@ def test_scan_does_not_message_about_healthy_holdings(monkeypatch):
     monkeypatch.setattr(bot.watcher, "get_holdings", lambda *a: [])
     out = bot.scan_once({1: [{"wallet": WALLET, "network": "solana"}]})
     assert len(out) == 1 and "WARN" in out[0][2]
+
+
+def test_small_holdings_are_ignored_in_report_and_scan(monkeypatch):
+    def h(addr, value):
+        return Holding(token=TokenRef(network="solana", address=addr, symbol=addr), amount=1.0, value_usd=value)
+    held = [h("BIG", 10.0), h("SMALL", 9.99), h("UNPRICED", None)]
+    monkeypatch.setattr(bot.watcher, "get_holdings", lambda *a: held)
+    monkeypatch.setattr(bot.watcher, "check_wallet", lambda *a: [])
+    html = render.render_wallet(tools.wallet_report(WALLET))
+    assert "BIG" in html and "SMALL" not in html and "Ignoring 2 holdings under $10" in html
+    seen = []
+    monkeypatch.setattr(bot.moves, "detect_moves", lambda toks, **k: seen.extend(t.address for t in toks) or [])
+    bot.scan_once({1: [{"wallet": WALLET, "network": "solana"}]})
+    assert seen == ["BIG"]

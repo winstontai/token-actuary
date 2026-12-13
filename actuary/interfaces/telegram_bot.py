@@ -232,6 +232,8 @@ def scan_once(subs: dict[int, list[dict]]) -> list[tuple[int, str, str]]:
         try:
             warnings[(wallet, network)] = watcher.check_wallet(wallet, network)
             for h in watcher.get_holdings(wallet, network):
+                if watcher.is_dust(h):
+                    continue
                 tokens[_key(h.token)] = h.token
                 holders.setdefault(_key(h.token), set()).add((wallet, network))
         except Exception:

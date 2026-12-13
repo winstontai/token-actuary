@@ -127,6 +127,7 @@ class WalletReport:
     network: str
     holdings: list[Holding]
     warnings: list[ExitWarning]
+    hidden: int = 0                   # holdings left out because they are under watcher.MIN_VALUE_USD
 
     @property
     def is_stub(self) -> bool:
@@ -136,7 +137,9 @@ class WalletReport:
 def wallet_report(wallet: str, network: str = "solana") -> WalletReport:
     w = clean_wallet(wallet)
     n = _clean_network(network) or "solana"
-    return WalletReport(w, n, watcher.get_holdings(w, n), watcher.check_wallet(w, n))
+    everything = watcher.get_holdings(w, n)
+    kept = [h for h in everything if not watcher.is_dust(h)]
+    return WalletReport(w, n, kept, watcher.check_wallet(w, n), hidden=len(everything) - len(kept))
 
 
 @dataclass
@@ -252,6 +255,7 @@ def check_wallet(wallet: str, network: str = "solana") -> dict:
     r = wallet_report(wallet, network)
     return {"wallet": r.wallet, "network": r.network,
             "holdings": [to_dict(h) for h in r.holdings],
+            "hidden_small_holdings": r.hidden, "min_value_usd": watcher.MIN_VALUE_USD,
             "warnings": [to_dict(w) for w in r.warnings],
             "is_stub": r.is_stub}
 
