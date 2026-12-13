@@ -100,7 +100,7 @@ def parts(monkeypatch):
 
 class TagChecker(HTMLParser):
     """Asserts Telegram-HTML validity: only supported tags, all balanced."""
-    ALLOWED = {"b", "i", "u", "s", "code", "pre", "a"}
+    ALLOWED = {"blockquote", "b", "i", "u", "s", "code", "pre", "a"}
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
@@ -351,7 +351,7 @@ def test_watch_unwatch_and_persistence(parts, store, tmp_path):
     u = make_update()
     run(bot.cmd_watch(u, make_context(store, [WALLET])))
     text = replies(u)[0]
-    assert "Watching" in text and "WARN" in text and "$512.00" in text
+    assert "Watching" in text and "WARN" in text and "$512" in text
     assert store.wallets(42) == [{"wallet": WALLET, "network": "solana"}]
     assert SubscriptionStore(tmp_path / "subs.json").all() == {42: [{"wallet": WALLET, "network": "solana"}]}
 
@@ -563,3 +563,53 @@ def test_scan_reports_a_collapse_even_when_the_wallet_check_fails(monkeypatch):
     assert [(c, k.split(":")[0]) for c, k, _ in out] == [(1, "collapse"), (2, "collapse")]   # every chat is told
     assert "COLLAPSED" in out[0][2] and "$500.00" in out[0][2] and "-99.9%" in out[0][2]
     assert bot.scan_once(subs) == []                                                         # and only once
+
+
+# --------------------------------------------------------------------------- short messages
+
+def _headline(html: str) -> str:
+    assert html.count("<blockquote expandable>") <= 1
+    return render._TAG.sub("", html.split("<blockquote")[0])
+
+
+def test_headlines_are_short_and_details_are_collapsed(parts):
+    t = _token()
+    for html in (render.render_odds(_odds(t)), render.render_quote(_quote(t, 1000)), render.render_memo(_memo("WIF")),
+                 render.render_move(_explain(_detect()[0])), render.render_warning(_warnings(WALLET)[0]),
+                 render.render_price(tools.price_verdict("WIF", 2.5))):
+        assert len(_headline(html)) < 300 and "<blockquote expandable>" in html
+    odds = render.render_odds(_odds(t))
+    assert "4,212" not in _headline(odds) and "4,212" in odds
+
+
+def test_huge_details_still_fit_one_telegram_message():
+    html = render.with_details(["head"], [f'<b>row {i}</b> <a href="https://x.io/{i}">{"y" * 60}</a>' for i in range(500)])
+    assert_valid_html(html)
+    assert render.visible_len(html) <= render.TELEGRAM_LIMIT and html.count("</") <= 100
+    assert render.chunk(html) == [html]
+
+
+def test_large_wallet_is_one_message():
+    held, warned = [], []
+    for i in range(31):
+        tok = TokenRef(network="solana", address=f"addr{i}", symbol=f"T{i}")
+        held.append(Holding(token=tok, amount=1.0, value_usd=1000.0 - i))
+        if i < 15:
+            warned.append(ExitWarning(token=tok, wallet=WALLET, severity=("exit", "warn", "watch")[i % 3],
+                                      reason="long reason " * 15, prob_dead_within={}, short="main pool volume down 95%"))
+    html = render.render_wallet(tools.WalletReport(WALLET, "solana", held, warned, hidden=145))
+    assert_valid_html(html)
+    assert len(render.chunk(html)) == 1 and len(_headline(html)) < 800
+    assert "Looks fine: T2 " in _headline(html) and "Not checked: T15 " in _headline(html)
+
+
+def test_odds_never_print_certainty():
+    o = _odds(_token(), stub=False)
+    o.conditional_alive, o.alive_at = {7: 1.0, 30: 0.0}, {90: 0.0}
+    assert "7d >99% · 30d <1%" in render.unescape(_headline(render.render_odds(o)))
+
+
+def test_quote_that_costs_the_full_cover_says_not_insurable():
+    q = _quote(_token(), 1000)
+    q.premium_usd, q.death_prob = 1000.0, 1.0
+    assert "Not insurable" in render.render_quote(q) and ">99% chance" in render.unescape(render.render_quote(q))

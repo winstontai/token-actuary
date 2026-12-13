@@ -120,6 +120,7 @@ class Holding:
 
 @dataclass
 class ExitWarning:
+    """`reason` is the full explanation; `short` is the few words shown first."""
     token: TokenRef
     wallet: str
     severity: Literal["watch", "warn", "exit"]
@@ -127,11 +128,12 @@ class ExitWarning:
     prob_dead_within: dict[int, float]   # {7: 0.81}
     sources: list[Source] = field(default_factory=list)
     is_stub: bool = False
+    short: str = ""
 
 
 def survival_chance(p: float, fmt) -> str:
-    """Format a survival probability; a finite cohort never justifies printing 100%."""
-    return ">99%" if p >= 0.995 else fmt(p)
+    """Format a survival probability; a finite cohort never justifies printing 100% or 0%."""
+    return ">99%" if p >= 0.995 else "<1%" if p < 0.005 else fmt(p)
 
 
 def to_dict(obj) -> dict:

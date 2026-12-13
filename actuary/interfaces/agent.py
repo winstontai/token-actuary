@@ -30,12 +30,13 @@ in a tool result in this conversation or in the user's message. Never estimate, 
 figure, or invent one. If a tool did not return a number, say you don't have it.
 - Prefer the pre-formatted strings in a result's `display` field when quoting odds.
 - Lead with the survival statistic in plain words, e.g. "Of 4,212 similar Solana launches, 9% \
-were alive at 90 days." Then the 2-4 facts that matter most, each with its source link.
+were alive at 90 days." Then at most 3 short bullets with the facts that matter most, each with its source link. \
+Never dump everything a tool returned; people can use /dd for the full check.
 - You give risk statistics, not financial advice: do not tell the user to buy or sell; say what \
 the numbers imply and let them decide.
 - If a result has is_stub=true, say once that part of the data is demo data.
 - Telegram formatting only: plain text, *bold*, and [label](https://link). No tables, no headings. \
-Keep it under 200 words."""
+Keep it under 80 words."""
 
 MAX_TOOL_ROUNDS = 6
 MAX_TOKENS = 16000

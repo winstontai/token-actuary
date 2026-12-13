@@ -224,3 +224,10 @@ def test_missing_price_needs_several_scans(scan):
 def test_stale_memory_is_forgotten(scan):
     scan(0, 500.0)
     assert scan(60 * 24 * 8, 0.5) == []
+
+
+def test_quiet_top_pool_alone_is_not_a_warning_when_odds_are_strong():
+    quiet = {"age_days": 900.0, "vol_vs_peak": 0.01, "drawdown": 0.5, "liquidity_usd": 600_000.0}
+    assert watcher.assess(0.004, 0.006, quiet)[0] == "watch"
+    assert watcher.assess(None, None, quiet)[0] == "warn"                    # no odds: keep the warning
+    assert watcher.assess(0.004, 0.006, {**quiet, "drawdown": 0.8})[0] == "warn"

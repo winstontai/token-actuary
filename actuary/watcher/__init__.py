@@ -28,6 +28,8 @@ Thresholds (any one trigger sets the level):
          | already 99%+ below its all-time peak but still trading (no p7/p30 then)
   watch  everything else that was checked
 Volume-vs-peak is ignored before day 3 (launch-day peaks always fade).
+Volume-vs-peak alone never warns when P(dead within 30 days) < 5%: it only sees the top
+pool, while the survival odds of listed coins already use volume from every venue.
 Established tokens (liquidity >= $2M and age >= 180d) are capped at "watch".
 """
 from __future__ import annotations
@@ -50,6 +52,7 @@ EXIT_LIQ_USD, WARN_LIQ_USD = 1_000.0, 10_000.0
 EXIT_LIQ_TREND, WARN_LIQ_TREND = -0.50, -0.25
 EXIT_VOL_VS_PEAK, WARN_VOL_VS_PEAK = 0.05, 0.20
 EXIT_DRAWDOWN, WARN_DRAWDOWN = 0.90, 0.70
+SAFE_P30 = 0.05
 MIN_AGE_FOR_VOLUME_DAYS = 3.0
 ESTABLISHED_LIQ_USD, ESTABLISHED_AGE_DAYS = 2_000_000.0, 180.0
 LIQ_TREND_LOOKBACK = timedelta(days=7)
@@ -220,6 +223,8 @@ def assess(p7: float | None, p30: float | None, pat: dict, collapsed: bool = Fal
         warn_t.append("volume")
     if dd is not None and dd >= WARN_DRAWDOWN and "volume+drawdown" not in exit_t:
         warn_t.append("drawdown")
+    if warn_t == ["volume"] and p30 is not None and p30 < SAFE_P30:
+        warn_t = []
     sev = "exit" if exit_t else "warn" if warn_t else "watch"
     established = liq is not None and liq >= ESTABLISHED_LIQ_USD and age is not None and age >= ESTABLISHED_AGE_DAYS
     if established and sev != "watch":
@@ -260,6 +265,26 @@ def _reason(token: TokenRef, sev: str, triggers: list[str], pat: dict, p7: float
     return "; ".join(parts) or "no pattern data"
 
 
+def _short(triggers: list[str], pat: dict, p30: float | None, p7: float | None) -> str:
+    """The two strongest triggers in a few words ("" when nothing fired)."""
+    def down(x: float) -> str:
+        return f"{x * 100:.0f}%"
+    text = {
+        "p7": lambda: f"{_dead_pct(p7)} chance it dies in 7 days",
+        "p30": lambda: f"{_dead_pct(p30)} chance it dies in 30 days",
+        "liquidity": lambda: f"only {fmt_usd(pat['liquidity_usd'])} liquidity",
+        "liq_trend": lambda: f"liquidity down {down(-pat['liq_trend'])} this week",
+        "volume+drawdown": lambda: f"main pool volume gone, price down {down(pat['drawdown'])}",
+        "collapsed": lambda: "99%+ below its all-time high",
+        "drawdown": lambda: f"price down {down(pat['drawdown'])} in 90 days",
+        "volume": lambda: f"main pool volume down {down(1 - pat['vol_vs_peak'])}",
+    }
+    picked = [k for k in text if k in triggers]
+    if "p7" in picked and "p30" in picked:
+        picked.remove("p30")
+    return ", ".join(text[k]() for k in picked[:2])
+
+
 def check_holding(wallet: str, h: Holding) -> ExitWarning:
     t = h.token
     odds = None
@@ -281,7 +306,8 @@ def check_holding(wallet: str, h: Holding) -> ExitWarning:
     if odds:
         sources += list(odds.sources)
     return ExitWarning(token=t, wallet=wallet, severity=sev, reason=_reason(t, sev, triggers, pat, p7, p30, odds),
-                       prob_dead_within=dead, sources=sources, is_stub=False)
+                       prob_dead_within=dead, sources=sources, is_stub=False,
+                       short="" if sev == "watch" else _short(triggers, pat, p30, p7))
 
 
 def check_wallet(wallet: str, network: str = "solana") -> list[ExitWarning]:

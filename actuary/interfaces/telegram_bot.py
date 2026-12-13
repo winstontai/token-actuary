@@ -36,16 +36,15 @@ ALERT_COOLDOWN_S = float(os.environ.get("ACTUARY_ALERT_COOLDOWN_S", str(6 * 3600
 HISTORY_TURNS = 3
 
 HELP = (
-    "<b>Token Actuary</b>: token risk from the survival statistics of thousands of past launches.\n\n"
-    "/dd <code>&lt;token&gt; [network]</code> due-diligence memo\n"
-    "/odds <code>&lt;token&gt; [network]</code> survival odds\n"
-    "/insure <code>&lt;token&gt; &lt;usd&gt; [days]</code> price insurance against the token dying\n"
-    "/price <code>&lt;token&gt; &lt;quoted_usd&gt;</code> sanity-check a swap quote (allow / warn / block)\n"
-    "/watch <code>&lt;wallet&gt; [network]</code> get exit warnings and move alerts for a wallet\n"
-    "/unwatch <code>[wallet]</code> stop watching one wallet or all\n"
-    "/watching list watched wallets\n\n"
-    "Or just ask: <i>should I buy WIF?</i>, <i>why did BONK pump?</i>\n"
-    "<code>token</code> = ticker, CoinGecko id or contract address. Statistics, not financial advice."
+    "<b>Token Actuary</b>\nHow long will a token last? Odds from thousands of past launches.\n\n"
+    "/dd WIF \u2013 full check\n"
+    "/odds WIF \u2013 survival odds\n"
+    "/insure WIF 500 30 \u2013 cost to insure $500 for 30 days\n"
+    "/price WIF 0.12 \u2013 is this swap price fair?\n"
+    "/watch <code>wallet</code> \u2013 alerts for a wallet\n"
+    "/watching, /unwatch \u2013 manage wallets\n\n"
+    "Chance to last 30 days: 🟢 90%+ 🟡 60%+ 🔴 less (or crashed) ⚪ unknown\n"
+    "<i>Use a ticker or a contract address. Not financial advice.</i>"
 )
 
 COMMANDS = [
@@ -168,8 +167,7 @@ async def cmd_watch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         added = _store(context).add(update.effective_chat.id, wallet, network)
     except ValueError as exc:
         return await send_html(update, f"⚠️ {render.esc(exc)}")
-    head = ("👀 Watching" if added else "Already watching") + f" <code>{render.esc(wallet)}</code>. " \
-           f"I check it every {max(1, SCAN_SECONDS // 60)} min and message you on exit warnings or big moves.\n\n"
+    head = f"👀 {'Watching' if added else 'Already watching'}, checked every {max(1, SCAN_SECONDS // 60)} min\n"
     await _typing(update, context)
     report = await asyncio.to_thread(tools.wallet_report, wallet, network)
     await send_html(update, head + render.render_wallet(report))
