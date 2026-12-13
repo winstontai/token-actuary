@@ -64,6 +64,12 @@ EXCLUDED = set(KNOWN) | {
     "2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo",  # PYUSD
 }
 LIQ_PATH = DATA_DIR / "watcher" / "liquidity.json"
+SEEN_PATH = DATA_DIR / "watcher" / "seen.json"     # holdings worth watching at the last scan
+
+COLLAPSE_DROP = 0.50                    # price fall from the remembered high that counts as a collapse
+COLLAPSE_HIGH_WINDOW = timedelta(hours=24)
+SEEN_TTL = timedelta(days=7)            # forget holdings not seen for this long
+NO_PRICE_SCANS = 3                      # scans in a row without a price before we call it dead (API gaps)
 SEVERITY_ORDER = {"exit": 0, "warn": 1, "watch": 2}
 
 
@@ -287,4 +293,63 @@ def check_wallet(wallet: str, network: str = "solana") -> list[ExitWarning]:
     return warnings
 
 
-__all__ = ["get_holdings", "check_wallet", "is_dust", "MIN_VALUE_USD"]
+# ---------------------------------------------------------------- collapses
+
+def _dollars(x: float) -> str:
+    return "under $0.01" if x < 0.01 else f"${x:,.2f}"
+
+
+def find_collapses(wallet: str, network: str, holdings: list[Holding],
+                   now: datetime | None = None) -> list[ExitWarning]:
+    """Holdings that were worth watching at an earlier scan and have since crashed into dust.
+
+    Dust is skipped everywhere else, so without this a token that rugs between two scans
+    would go silent. Reports each crash once. Not reported: tokens sold or moved out (balance
+    down by more than half), holdings that merely drifted under the limit, and short price gaps.
+    Call once per scan: it updates SEEN_PATH."""
+    now = now or datetime.now(timezone.utc)
+    state = read_json(SEEN_PATH, {})
+    key = f"{network}:{wallet}"
+    before, after, out = state.get(key, {}), {}, []
+    for h in holdings:
+        t = h.token
+        if t.address in EXCLUDED:
+            continue
+        prev = before.get(t.address)
+        if prev and now - datetime.fromisoformat(prev["seen"]) > SEEN_TTL:
+            prev = None
+        if not is_dust(h):
+            price = h.value_usd / h.amount
+            high, high_at = price, now.isoformat()
+            if prev and prev["high"] > price and now - datetime.fromisoformat(prev["high_at"]) <= COLLAPSE_HIGH_WINDOW:
+                high, high_at = prev["high"], prev["high_at"]
+            after[t.address] = {"symbol": t.symbol, "name": t.name, "coingecko_id": t.coingecko_id,
+                                "amount": h.amount, "high": high, "high_at": high_at,
+                                "seen": now.isoformat(), "no_price": 0}
+            continue
+        if not prev or h.amount < prev["amount"] * 0.5:
+            continue
+        was = prev["high"] * h.amount
+        ago = fmt_age(hours_since(datetime.fromisoformat(prev["high_at"]), now))
+        if h.value_usd is None:
+            if prev["no_price"] + 1 < NO_PRICE_SCANS:
+                after[t.address] = {**prev, "no_price": prev["no_price"] + 1}
+                continue
+            reason = f"this holding was worth {_dollars(was)} {ago} ago and no longer has a market price"
+        else:
+            drop = 1 - h.value_usd / was
+            if drop < COLLAPSE_DROP:
+                continue
+            reason = f"this holding went from {_dollars(was)} to {_dollars(h.value_usd)} in {ago} ({fmt_pct(-drop * 100)})"
+        token = TokenRef(network=network, address=t.address, symbol=t.symbol or prev["symbol"],
+                         name=t.name or prev["name"], coingecko_id=t.coingecko_id or prev["coingecko_id"])
+        out.append(ExitWarning(token=token, wallet=wallet, severity="exit", reason=reason, prob_dead_within={},
+                               sources=[Source(f"{token.symbol or token.address} on GeckoTerminal",
+                                               cg.token_page(network, t.address))], is_stub=False))
+    state[key] = after
+    write_json(SEEN_PATH, {k: v for k, v in state.items() if k == key or any(
+        now - datetime.fromisoformat(r["seen"]) <= SEEN_TTL for r in v.values())})
+    return out
+
+
+__all__ = ["get_holdings", "check_wallet", "find_collapses", "is_dust", "MIN_VALUE_USD"]

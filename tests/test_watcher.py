@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from actuary import cg, survival, watcher
-from actuary.contracts import Source, SurvivalOdds
+from actuary.contracts import Holding, Source, SurvivalOdds, TokenRef
 from actuary.moves import _common
 from actuary.watcher import rpc
 
@@ -170,3 +170,57 @@ def test_check_wallet_skips_holdings_under_ten_dollars(wallet, monkeypatch):
     checked = [w.token.address for w in watcher.check_wallet(wallet)]
     assert GODS in checked and SPCX not in checked
     assert all(value[a] >= 10 for a in checked)
+
+
+# ---------------------------------------------------------------- collapses
+
+T0 = datetime(2026, 12, 1, tzinfo=timezone.utc)
+
+
+@pytest.fixture
+def scan(monkeypatch, tmp_path):
+    """scan(minutes, value, amount) -> collapse warnings for a one-token wallet."""
+    monkeypatch.setattr(watcher, "SEEN_PATH", tmp_path / "seen.json")
+
+    def go(minutes, value, amount=100.0, symbol="RUG"):
+        held = [] if amount == 0 else [Holding(TokenRef("solana", "RUGmint", symbol=symbol), amount, value)]
+        return watcher.find_collapses("W", "solana", held, T0 + timedelta(minutes=minutes))
+    return go
+
+
+def test_collapse_is_reported_once_with_the_remembered_name(scan):
+    assert scan(0, 500.0) == []
+    (w,) = scan(10, 0.5, symbol=None)                      # dust has no metadata any more
+    assert w.severity == "exit" and w.token.symbol == "RUG" and w.prob_dead_within == {}
+    assert "$500.00 to $0.5" in w.reason and "10 min" in w.reason and "-99.9%" in w.reason
+    assert scan(20, 0.5) == []
+
+
+def test_crash_over_several_scans_is_measured_from_the_high(scan):
+    scan(0, 500.0), scan(10, 12.0)                         # 12 -> 9 alone would look like a small dip
+    (w,) = scan(20, 9.0)
+    assert "$500.00" in w.reason
+
+
+def test_selling_or_drifting_is_not_a_collapse(scan):
+    scan(0, 500.0)
+    assert scan(10, 0.5, amount=0.1) == []                 # sold nearly all, price unchanged
+    scan(20, 500.0)
+    assert scan(30, None, amount=0) == []                  # sold everything
+    scan(40, 10.5)
+    assert scan(50, 9.5) == []                             # drifted under the limit
+    assert scan(60, 0.01) == []                            # already dust: nothing to say
+
+
+def test_missing_price_needs_several_scans(scan):
+    scan(0, 500.0)
+    assert scan(10, None) == [] and scan(20, None) == []
+    assert scan(30, 500.0) == []                           # it was an API gap
+    assert scan(40, None) == [] and scan(50, None) == []
+    (w,) = scan(60, None)
+    assert "no longer has a market price" in w.reason
+
+
+def test_stale_memory_is_forgotten(scan):
+    scan(0, 500.0)
+    assert scan(60 * 24 * 8, 0.5) == []

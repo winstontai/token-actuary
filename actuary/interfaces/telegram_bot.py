@@ -227,15 +227,18 @@ def scan_once(subs: dict[int, list[dict]]) -> list[tuple[int, str, str]]:
     Each unique wallet and token is queried once, however many chats watch it."""
     wallets = {(w["wallet"], w["network"]) for ws in subs.values() for w in ws}
     warnings, holders = {}, {}            # (wallet, net) -> [ExitWarning]; token key -> {(wallet, net)}
+    collapsed: dict[tuple[str, str], list] = {}
     tokens: dict[tuple[str, str], TokenRef] = {}
     for wallet, network in wallets:
         try:
-            warnings[(wallet, network)] = watcher.check_wallet(wallet, network)
-            for h in watcher.get_holdings(wallet, network):
+            holdings = watcher.get_holdings(wallet, network)
+            collapsed[(wallet, network)] = watcher.find_collapses(wallet, network, holdings)
+            for h in holdings:
                 if watcher.is_dust(h):
                     continue
                 tokens[_key(h.token)] = h.token
                 holders.setdefault(_key(h.token), set()).add((wallet, network))
+            warnings[(wallet, network)] = watcher.check_wallet(wallet, network)
         except Exception:
             log.exception("wallet scan failed for %s", wallet)
     notes = []
@@ -249,6 +252,8 @@ def scan_once(subs: dict[int, list[dict]]) -> list[tuple[int, str, str]]:
     for chat_id, ws in subs.items():
         mine = {(w["wallet"], w["network"]) for w in ws}
         for wn in mine:
+            for w in collapsed.get(wn, []):
+                out.append((chat_id, f"collapse:{w.wallet}:{w.token.address}", render.render_collapse(w)))
             for w in warnings.get(wn, []):
                 if w.severity == "watch":   # checked and fine: not worth a message
                     continue

@@ -193,6 +193,14 @@ def render_warning(w: ExitWarning) -> str:
     return "\n".join(lines) + "\n" + sources_block(w.sources)
 
 
+def render_collapse(w: ExitWarning) -> str:
+    return "\n".join([
+        badge(w) + f"💥 <b>COLLAPSED</b> {token_line(w.token)}",
+        esc(w.reason[:1].upper() + w.reason[1:]) + ".",
+        "It is now too small to watch, so this is the last alert about it.",
+        f"Wallet <code>{esc(w.wallet)}</code>"]) + "\n" + sources_block(w.sources)
+
+
 def render_holding(h: Holding) -> str:
     value = f" ≈ {usd(h.value_usd)}" if h.value_usd is not None else ""
     return f"• {token_line(h.token)}: {h.amount:,.4g}{value}"

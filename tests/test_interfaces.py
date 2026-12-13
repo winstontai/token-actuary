@@ -28,6 +28,11 @@ WALLET = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU"
 GT = "https://www.geckoterminal.com/solana/tokens/WIFaddr"
 
 
+@pytest.fixture(autouse=True)
+def _private_watcher_state(monkeypatch, tmp_path):
+    monkeypatch.setattr(bot.watcher, "SEEN_PATH", tmp_path / "seen.json")   # never touch the real bot's memory
+
+
 # --------------------------------------------------------------------------- fakes
 
 def _token(query="WIF", network=None):
@@ -539,3 +544,22 @@ def test_small_holdings_are_ignored_in_report_and_scan(monkeypatch):
     monkeypatch.setattr(bot.moves, "detect_moves", lambda toks, **k: seen.extend(t.address for t in toks) or [])
     bot.scan_once({1: [{"wallet": WALLET, "network": "solana"}]})
     assert seen == ["BIG"]
+
+
+def test_scan_reports_a_collapse_even_when_the_wallet_check_fails(monkeypatch):
+    value = {"now": 500.0}
+    monkeypatch.setattr(bot.watcher, "get_holdings",
+                        lambda *a: [Holding(token=_token(), amount=100.0, value_usd=value["now"])])
+    monkeypatch.setattr(bot.watcher, "check_wallet", lambda *a: [])
+    monkeypatch.setattr(bot.moves, "detect_moves", lambda *a, **k: [])
+    subs = {1: [{"wallet": WALLET, "network": "solana"}], 2: [{"wallet": WALLET, "network": "solana"}]}
+    assert bot.scan_once(subs) == []
+    value["now"] = 0.4
+
+    def down(*a):
+        raise RuntimeError("API down")
+    monkeypatch.setattr(bot.watcher, "check_wallet", down)
+    out = bot.scan_once(subs)
+    assert [(c, k.split(":")[0]) for c, k, _ in out] == [(1, "collapse"), (2, "collapse")]   # every chat is told
+    assert "COLLAPSED" in out[0][2] and "$500.00" in out[0][2] and "-99.9%" in out[0][2]
+    assert bot.scan_once(subs) == []                                                         # and only once
