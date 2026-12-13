@@ -9,7 +9,7 @@ import statistics
 from datetime import datetime, timedelta, timezone
 
 from .. import cg, survival
-from ..contracts import Fact, MoveEvent, Source, TokenRef, survival_chance
+from ..contracts import Fact, MoveEvent, Source, TokenRef, chance
 from ._common import (category_page, cget, fmt_age, fmt_pct, fmt_pct_prob, fmt_price, fmt_usd, gt_category_page,
                       hours_since, num, parse_ts, short_addr, tx_page)
 
@@ -272,15 +272,13 @@ def survival_context(token: TokenRef) -> tuple[str | None, list[Source]]:
         o = survival.get_survival_odds(token)
     except Exception:
         return None, []
-    parts = []
-    cond = sorted(o.conditional_alive.items())
-    if cond:
-        odds = ", ".join(f"{d} more days {survival_chance(p, fmt_pct_prob)}" for d, p in cond)
-        parts.append(f"at {o.age_days:.0f} days old, P(still alive | alive today): {odds}")
-    if o.median_lifespan_days is not None:
-        whose = f"of {o.curve_label}" if o.curve_label else "in cohort"
-        parts.append(f"median lifespan {whose} {o.median_lifespan_days:.0f} days")
-    text = f"Cohort {o.cohort_label} (n={o.cohort_size:,}): " + "; ".join(parts)
+    if o.conditional_alive:
+        halves = ", ".join(f"{chance(p, fmt_pct_prob)} within {d} days" for d, p in sorted(o.drop_half.items()))
+        dies = ", ".join(f"{chance(1 - p, fmt_pct_prob)} within {d} days" for d, p in sorted(o.conditional_alive.items()))
+        text = (f"compared with {o.cohort_size:,} past tokens that looked like it ({o.cohort_label}): "
+                + (f"chance it halves or dies {halves}; " if halves else "") + f"chance it dies {dies}")
+    else:
+        text = o.cohort_label
     if o.hazard_flags:
         text += ". Flags: " + "; ".join(o.hazard_flags)
     if o.is_stub:

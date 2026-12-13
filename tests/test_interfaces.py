@@ -22,6 +22,7 @@ from actuary.contracts import (DDMemo, ExitWarning, Fact, Holding, InsuranceQuot
 from actuary.interfaces import agent as agent_mod
 from actuary.interfaces import render, telegram_bot as bot, tools
 from actuary.interfaces.store import SubscriptionStore
+from actuary.watcher import Alert, Scan
 
 ROOT = Path(__file__).resolve().parent.parent
 WALLET = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU"
@@ -30,7 +31,7 @@ GT = "https://www.geckoterminal.com/solana/tokens/WIFaddr"
 
 @pytest.fixture(autouse=True)
 def _private_watcher_state(monkeypatch, tmp_path):
-    monkeypatch.setattr(bot.watcher, "SEEN_PATH", tmp_path / "seen.json")   # never touch the real bot's memory
+    monkeypatch.setattr(bot.watcher, "MEMORY_PATH", tmp_path / "memory.json")   # never touch the real bot's memory
 
 
 # --------------------------------------------------------------------------- fakes
@@ -42,7 +43,7 @@ def _token(query="WIF", network=None):
 def _odds(token, stub=True):
     return SurvivalOdds(token=token, cohort_label="Solana launches, <$10k day-1 volume", cohort_size=4212,
                         alive_at={30: 0.21, 90: 0.09, 180: 0.04}, median_lifespan_days=6.0, age_days=12.0,
-                        conditional_alive={7: 0.55, 30: 0.25}, hazard_flags=["mint authority live"],
+                        conditional_alive={7: 0.55, 30: 0.25}, drop_half={7: 0.6, 30: 0.9}, hazard_flags=["mint authority live"],
                         sources=[Source("cohort table", "coingecko-api:/onchain/pools/megafilter"),
                                  Source("WIF on GeckoTerminal", GT)], is_stub=stub)
 
@@ -64,13 +65,17 @@ def _holdings(wallet, network="solana"):
     return [Holding(token=_token(), amount=1e6, value_usd=512.0)]
 
 
-def _warnings(wallet, network="solana"):
+def _warnings(wallet, network="solana", holdings=None):
     return [ExitWarning(token=_token(), wallet=wallet, severity="warn", reason="day 12, volume down 70%",
                         prob_dead_within={7: 0.81}, sources=[Source("pool", GT)], is_stub=True)]
 
 
-def _detect(tokens=None, threshold_pct=20.0):
+def _detect(tokens=None, threshold_pct=20.0, dedupe=True):
     return [MoveEvent(token=(tokens or [_token()])[0], pct_change=42.0, window="1h", price_usd=0.0123)]
+
+
+def _scan(*alerts, held=None):
+    return lambda wallet, network, memory: Scan(_holdings(wallet) if held is None else held, list(alerts))
 
 
 def _explain(event):
@@ -151,7 +156,7 @@ def test_tool_handlers_return_json_dicts(parts):
 
 
 def test_explain_move_when_nothing_moved(parts, monkeypatch):
-    monkeypatch.setattr(tools.moves, "detect_moves", lambda tokens=None, threshold_pct=20.0: [])
+    monkeypatch.setattr(tools.moves, "detect_moves", lambda tokens=None, threshold_pct=20.0, dedupe=True: [])
     out = tools.explain_move("WIF", threshold_pct=5)
     assert out["moved"] is False and "5%" in out["message"]
 
@@ -368,20 +373,70 @@ def test_watch_unwatch_and_persistence(parts, store, tmp_path):
     assert "Stopped watching" in replies(u)[0] and store.all() == {}
 
 
-def test_scan_job_pushes_warnings_and_moves_once(parts, store):
+def test_scan_job_bundles_warnings_and_sends_each_thing_once(parts, store, monkeypatch):
+    w = _warnings(WALLET)[0]
+    monkeypatch.setattr(bot.watcher, "scan_wallet", _scan(Alert("riskier", w, 512.0), Alert("riskier", w, 90.0)))
     store.add(42, WALLET)
     store.add(7, WALLET)
     ctx = make_context(store)
     run(bot.scan_job(ctx))
     sent = ctx.bot.send_message.call_args_list
-    chats = sorted(c.args[0] for c in sent)
-    assert chats == [7, 7, 42, 42]                      # one warning + one move note per chat
+    assert sorted(c.args[0] for c in sent) == [7, 7, 42, 42]    # two risky holdings = one message, plus a move note
     for c in sent:
         assert c.kwargs["parse_mode"] == "HTML"
         assert_valid_html(c.args[1])
-    assert any("+42.0%" in c.args[1] for c in sent)
-    run(bot.scan_job(ctx))                               # same alerts again: suppressed by cooldown
-    assert len(ctx.bot.send_message.call_args_list) == 4
+    assert any("+42.0%" in c.args[1] for c in sent) and any("2 holdings got riskier" in c.args[1] for c in sent)
+    monkeypatch.setattr(bot.watcher, "scan_wallet", _scan())
+    run(bot.scan_job(ctx))                                      # the same move again: already said
+    assert len(ctx.bot.send_message.call_args_list) == 4 and store.outbox() == []
+
+
+def test_an_alert_telegram_did_not_take_is_sent_next_time(parts, store, monkeypatch, tmp_path):
+    from telegram.error import Forbidden, NetworkError
+    crash = ExitWarning(token=_token(), wallet=WALLET, severity="exit", reason="your $500.00 is now $0.40 (-99.9% in 10m); "
+                        "only $12 of liquidity left", prob_dead_within={}, sources=[])
+    monkeypatch.setattr(bot.watcher, "scan_wallet", _scan(Alert("crash", crash, 0.4), held=[]))
+    store.add(42, WALLET)
+    ctx = make_context(store)
+    ctx.bot.send_message = AsyncMock(side_effect=NetworkError("no internet"))
+    run(bot.scan_job(ctx))
+    assert len(store.outbox()) == 1 and len(SubscriptionStore(tmp_path / "subs.json").outbox()) == 1    # survives a restart
+    monkeypatch.setattr(bot.watcher, "scan_wallet", _scan(held=[]))
+    ctx.bot.send_message = AsyncMock()
+    run(bot.scan_job(ctx))
+    (call,) = ctx.bot.send_message.call_args_list
+    assert "CRASHED" in call.args[1] and "$500.00" in call.args[1] and store.outbox() == []
+    store.queue([(42, "x")])
+    ctx.bot.send_message = AsyncMock(side_effect=Forbidden("blocked"))
+    run(bot.deliver(ctx.bot, store))
+    assert store.all() == {}                                    # blocked the bot: stop watching for them
+
+
+def test_one_failing_wallet_does_not_hide_the_others(parts, store, monkeypatch):
+    def scan(wallet, network, memory):
+        if wallet == "bad":
+            raise RuntimeError("rpc down")
+        return Scan([], [Alert("riskier", _warnings(wallet)[0], 5.0)])
+    monkeypatch.setattr(bot.watcher, "scan_wallet", scan)
+    out, failed = bot.scan_once({1: [{"wallet": "bad", "network": "solana"}, {"wallet": WALLET, "network": "solana"}]}, {})
+    assert len(out) == 1 and failed == [("bad", "solana")]
+
+
+def test_people_are_told_once_when_their_wallet_cannot_be_read():
+    subs, memory, bad = {1: [{"wallet": WALLET, "network": "solana"}]}, {}, [(WALLET, "solana")]
+    said = [bot.blind_notices(subs, bad, memory, now=600.0 * i) for i in range(8)]
+    assert [len(x) for x in said] == [0, 0, 0, 1, 0, 0, 0, 0] and "30 min" in said[3][0][1]
+    assert "again" in bot.blind_notices(subs, [], memory, now=9000.0)[0][1]
+    assert bot.blind_notices(subs, [], memory, now=9600.0) == []
+
+
+def test_outage_message_does_not_blame_the_token(parts, store, monkeypatch):
+    def down(*a, **k):
+        raise tools.cg.DataUnavailable("x")
+    monkeypatch.setattr(tools.survival, "get_survival_odds", down)
+    u = make_update()
+    run(bot.cmd_odds(u, make_context(store, ["WIF"])))
+    assert "isn't answering" in replies(u)[0] and "%" not in replies(u)[0]
 
 
 def test_free_text_without_agent(store):
@@ -509,27 +564,41 @@ def test_unavailable_quote_never_looks_like_zero_risk(monkeypatch):
 
 def test_odds_attribute_the_curve_to_its_own_cohort():
     o = _odds(_token(), stub=False)
-    o.cohort_label, o.cohort_size = "big coins (n=39)", 39
+    o.cohort_label, o.cohort_size = "big coins", 39
     o.curve_label, o.curve_size = "all listed coins (n=1,334)", 1334
-    compared, chances = render.render_odds(o).split("Alive at")
-    assert "all listed coins" in compared and "big coins" not in compared
-    assert "big coins" in chances
+    chances, scale = render.render_odds(o).split("For scale")
+    assert "big coins" in chances and "all listed coins" not in chances
+    assert "all listed coins" in scale and "big coins" not in scale
 
 
-def test_odds_without_a_cohort_have_no_empty_lines():
+def test_odds_lead_with_halving():
+    head = _headline(render.render_odds(_odds(_token(), stub=False)))
+    assert "Halves or dies: 7d 60% · 30d 90%" in head and "Dies: 7d 45% · 30d 75%" in head
+    assert head.index("Halves") < head.index("Dies:")
+
+
+def test_dot_follows_halving_and_is_never_green_on_a_serious_flag():
     o = _odds(_token(), stub=False)
-    o.alive_at, o.conditional_alive, o.cohort_size, o.median_lifespan_days = {}, {}, 0, None
+    o.hazard_flags, o.conditional_alive = [], {30: 0.99}
+    for half, dot in ((0.05, "🟢"), (0.2, "🟡"), (0.5, "🔴")):    # 99% survival can still be red
+        o.drop_half = {30: half}
+        assert render.risk_dot(o) == dot
+    o.drop_half = {30: 0.05}
+    o.hazard_flags = ["top-10 holders own 88%"]
+    assert render.risk_dot(o) == "🟡"
+    o.hazard_flags = ["GeckoTerminal flags this token as a honeypot: you may not be able to sell"]
+    assert render.risk_dot(o) == "🔴"
+    for status, dot in (("dead", "🔴"), ("collapsed", "🔴"), ("pegged", "⚪"), ("unknown", "⚪")):
+        assert render.risk_dot(SurvivalOdds(token=_token(), cohort_label="x", cohort_size=0, alive_at={},
+                                            median_lifespan_days=None, age_days=1.0, conditional_alive={}, status=status)) == dot
+
+
+def test_odds_without_a_cohort_show_no_chances():
+    o = _odds(_token(), stub=False)
+    o.alive_at, o.conditional_alive, o.drop_half, o.cohort_size, o.status = {}, {}, {}, 0, "dead"
+    o.hazard_flags = ["DEAD RIGHT NOW: under $1,000 a day"]
     html = render.render_odds(o)
-    assert "Alive at" not in html and "Chance it survives" not in html
-
-
-def test_scan_does_not_message_about_healthy_holdings(monkeypatch):
-    calm = _warnings(WALLET)[0]
-    calm.severity = "watch"
-    monkeypatch.setattr(bot.watcher, "check_wallet", lambda *a: [calm, *_warnings(WALLET)])
-    monkeypatch.setattr(bot.watcher, "get_holdings", lambda *a: [])
-    out = bot.scan_once({1: [{"wallet": WALLET, "network": "solana"}]})
-    assert len(out) == 1 and "WARN" in out[0][2]
+    assert "%" not in _headline(html) and "Almost no trading" in html and "🔴" in html
 
 
 def test_small_holdings_are_ignored_in_report_and_scan(monkeypatch):
@@ -542,27 +611,9 @@ def test_small_holdings_are_ignored_in_report_and_scan(monkeypatch):
     assert "BIG" in html and "SMALL" not in html and "Ignoring 2 holdings under $10" in html
     seen = []
     monkeypatch.setattr(bot.moves, "detect_moves", lambda toks, **k: seen.extend(t.address for t in toks) or [])
-    bot.scan_once({1: [{"wallet": WALLET, "network": "solana"}]})
+    monkeypatch.setattr(bot.watcher, "scan_wallet", _scan(held=held))
+    bot.scan_once({1: [{"wallet": WALLET, "network": "solana"}]}, {})
     assert seen == ["BIG"]
-
-
-def test_scan_reports_a_collapse_even_when_the_wallet_check_fails(monkeypatch):
-    value = {"now": 500.0}
-    monkeypatch.setattr(bot.watcher, "get_holdings",
-                        lambda *a: [Holding(token=_token(), amount=100.0, value_usd=value["now"])])
-    monkeypatch.setattr(bot.watcher, "check_wallet", lambda *a: [])
-    monkeypatch.setattr(bot.moves, "detect_moves", lambda *a, **k: [])
-    subs = {1: [{"wallet": WALLET, "network": "solana"}], 2: [{"wallet": WALLET, "network": "solana"}]}
-    assert bot.scan_once(subs) == []
-    value["now"] = 0.4
-
-    def down(*a):
-        raise RuntimeError("API down")
-    monkeypatch.setattr(bot.watcher, "check_wallet", down)
-    out = bot.scan_once(subs)
-    assert [(c, k.split(":")[0]) for c, k, _ in out] == [(1, "collapse"), (2, "collapse")]   # every chat is told
-    assert "COLLAPSED" in out[0][2] and "$500.00" in out[0][2] and "-99.9%" in out[0][2]
-    assert bot.scan_once(subs) == []                                                         # and only once
 
 
 # --------------------------------------------------------------------------- short messages
@@ -600,13 +651,13 @@ def test_large_wallet_is_one_message():
     html = render.render_wallet(tools.WalletReport(WALLET, "solana", held, warned, hidden=145))
     assert_valid_html(html)
     assert len(render.chunk(html)) == 1 and len(_headline(html)) < 800
-    assert "Looks fine: T2 " in _headline(html) and "Not checked: T15 " in _headline(html)
+    assert "No warning signs: T2 " in _headline(html) and "Not checked: T15 " in _headline(html)
 
 
 def test_odds_never_print_certainty():
     o = _odds(_token(), stub=False)
-    o.conditional_alive, o.alive_at = {7: 1.0, 30: 0.0}, {90: 0.0}
-    assert "7d >99% · 30d <1%" in render.unescape(_headline(render.render_odds(o)))
+    o.conditional_alive, o.drop_half = {7: 1.0, 30: 0.0}, {7: 0.0, 30: 1.0}
+    assert "7d <1% · 30d >99%" in render.unescape(_headline(render.render_odds(o)))
 
 
 def test_quote_that_costs_the_full_cover_says_not_insurable():
@@ -614,9 +665,6 @@ def test_quote_that_costs_the_full_cover_says_not_insurable():
     q.premium_usd, q.death_prob = 1000.0, 1.0
     html = render.render_quote(q)
     assert "Not insurable" in html and "High risk: more than 99 in 100" in html and "would cost about" not in html
-    q.explanation = "Uninsurable: WIF already meets our death rule"
-    html = render.render_quote(q)
-    assert "already dead by our rule" in html and "chance it dies" not in html
 
 
 def test_memo_does_not_show_the_insurance_fee():
@@ -625,10 +673,11 @@ def test_memo_does_not_show_the_insurance_fee():
 
 def test_quote_reads_as_plain_risk():
     q = _quote(_token(), 500)
-    q.death_prob, q.premium_usd = 0.0056, 3.5
+    q.death_prob, q.drop_half_prob, q.premium_usd = 0.0056, 0.066, 3.5
     head = _headline(render.render_quote(q))
     assert "🟢 Low risk: about 6 in 1,000 chance it dies within 30 days" in head
-    assert "If insurance existed, covering $500 would cost about $3.50" in head
+    assert "Far more likely: it loses half its value (7%)" in head
+    assert "If insurance existed, covering $500 against dying would cost about $3.50" in head
     assert render.out_of(0.0001) == "less than 1 in 1,000" and render.out_of(0.43) == "about 43 in 100"
     assert "Low" not in render.risk_level(0.05, 1)       # 5% a day is not low risk
     assert "High" in render.risk_level(0.5, 365)         # nor is losing half of them in a year

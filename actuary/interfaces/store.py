@@ -1,8 +1,8 @@
-"""Tiny JSON store for Telegram wallet subscriptions and alert de-duplication.
+"""Tiny JSON store for Telegram wallet subscriptions and alerts waiting to be delivered.
 
 File: data/telegram_subscriptions.json (data/ is gitignored).
 {"chats": {"<chat_id>": {"wallets": [{"wallet": "...", "network": "solana"}],
-                         "alerts": {"<key>": <unix ts>}}}}
+                         "outbox": [{"html": "...", "at": <unix ts>}]}}}
 """
 from __future__ import annotations
 
@@ -40,7 +40,7 @@ class SubscriptionStore:
         os.replace(tmp, self.path)
 
     def _chat(self, chat_id: int) -> dict:
-        return self._data["chats"].setdefault(str(chat_id), {"wallets": [], "alerts": {}})
+        return self._data["chats"].setdefault(str(chat_id), {"wallets": []})
 
     def add(self, chat_id: int, wallet: str, network: str = "solana") -> bool:
         """True if newly added. Raises ValueError when the chat is at its limit."""
@@ -77,19 +77,28 @@ class SubscriptionStore:
             return {int(cid): [dict(w) for w in c["wallets"]]
                     for cid, c in self._data["chats"].items() if c["wallets"]}
 
-    def should_alert(self, chat_id: int, key: str, cooldown_s: float, now: float | None = None) -> bool:
-        """True (and records it) unless the same alert went to this chat within cooldown_s."""
+    # ---- outbox: alerts are written down before they are sent and removed once Telegram took them
+
+    def queue(self, messages: list[tuple[int, str]], now: float | None = None) -> None:
         now = time.time() if now is None else now
         with self._lock:
-            chat = self._data["chats"].get(str(chat_id))
-            if chat is None:
-                return False
-            alerts = chat.setdefault("alerts", {})
-            for k, ts in list(alerts.items()):          # prune old keys
-                if now - ts > max(cooldown_s, 86400):
-                    del alerts[k]
-            if now - alerts.get(key, -1e18) < cooldown_s:
-                return False
-            alerts[key] = now
-            self._save()
-            return True
+            for chat_id, html in messages:
+                if chat := self._data["chats"].get(str(chat_id)):
+                    box = chat.setdefault("outbox", [])
+                    if all(m["html"] != html for m in box):
+                        box.append({"html": html, "at": now})
+            if messages:
+                self._save()
+
+    def outbox(self, max_age_s: float = 86400, now: float | None = None) -> list[tuple[int, str, float]]:
+        """(chat_id, html, queued_at), oldest first. Messages older than max_age_s are no longer news."""
+        now = time.time() if now is None else now
+        with self._lock:
+            return sorted(((int(c), m["html"], m["at"]) for c, d in self._data["chats"].items()
+                           for m in d.get("outbox", []) if now - m["at"] <= max_age_s), key=lambda x: x[2])
+
+    def sent(self, chat_id: int, html: str) -> None:
+        with self._lock:
+            if chat := self._data["chats"].get(str(chat_id)):
+                chat["outbox"] = [m for m in chat.get("outbox", []) if m["html"] != html and time.time() - m["at"] <= 86400]
+                self._save()

@@ -146,7 +146,7 @@ def test_explain_onchain_token(replay):
     assert any(l.startswith("Buys vs sells (1h") for l in labels)
     assert any(l.startswith("Volume") for l in labels)
     assert all(f.source.url.startswith("https://") for f in note.drivers)
-    assert note.survival_context and "7 more days 60%" in note.survival_context
+    assert note.survival_context and "dies 40% within 7 days" in note.survival_context
     assert note.markdown.startswith("*RAGEPROMPT*") and "+240.2% in 1h" in note.markdown
     assert "](https://www.geckoterminal.com/" in note.markdown
     assert len(note.sources) == len({s.url for s in note.sources})

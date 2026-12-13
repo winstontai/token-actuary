@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 
 from .. import cg
 from ..contracts import Fact, Source, TokenRef
+from ..survival.model import is_honeypot
 from . import api
 from .fmt import age_text, day, esc, intc, minute, num, parse_ts, pct, short_addr, usd
 
@@ -233,7 +234,11 @@ def gather(token: TokenRef) -> Snapshot:
                 snap.add("Safety", label, "live" if val == "yes" else "revoked", "GeckoTerminal", tpage)
                 if val == "yes":
                     snap.flag(f"{label} live", risk, "GeckoTerminal", tpage)
-        if info.get("is_honeypot") == "yes":
+        honeypot = is_honeypot(info)
+        if honeypot is not True:
+            snap.add("Safety", "Honeypot check", "passed" if honeypot is False else "not available for this token",
+                     "GeckoTerminal", tpage)
+        else:
             snap.add("Safety", "Honeypot check", "flagged as honeypot", "GeckoTerminal", tpage)
             snap.flag("Honeypot", "GeckoTerminal flags this token as a honeypot", "GeckoTerminal", tpage)
         score = num(info.get("gt_score"))

@@ -15,6 +15,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
+from .. import cg
 from . import tools
 
 log = logging.getLogger(__name__)
@@ -40,6 +41,9 @@ async def _run(fn, *args) -> dict[str, Any]:
         return await anyio.to_thread.run_sync(fn, *args)
     except tools.ToolInputError as exc:
         raise ToolError(str(exc)) from exc   # shown to the calling agent so it can fix its arguments
+    except (cg.DataUnavailable, cg.CoinGeckoError) as exc:
+        raise ToolError("CoinGecko is not answering right now, so there is no result. This says nothing about the "
+                        "token's risk. Try again in a few minutes.") from exc
 
 
 @mcp.tool(description=tools.DESCRIPTIONS["get_survival_odds"])

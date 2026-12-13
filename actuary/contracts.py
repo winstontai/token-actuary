@@ -55,9 +55,21 @@ class SurvivalOdds:
     # cohort_label, which then only describes conditional_alive and the quote.
     curve_label: str | None = None
     curve_size: int | None = None
-    # Price already fell 99%+ from its peak (our death rule) but the token still
-    # trades: a past event, so conditional_alive is empty and there is no quote.
-    collapsed: bool = False
+    # P(price halves, or the token dies, within N days), same cohort and horizons as
+    # conditional_alive. This is the risk most holders care about: a coin can lose 90%
+    # and still count as alive.
+    drop_half: dict[int, float] = field(default_factory=dict)
+    # "alive"      odds are given
+    # "dead"       under $1,000 a day for 7+ straight days, right now
+    # "collapsed"  99%+ below its peak but still trading (a past loss, not a forecast)
+    # "pegged"     price barely moves (stablecoin or similar): odds would not apply
+    # "unknown"    nothing comparable to judge it by
+    # Only "alive" has conditional_alive, drop_half and an insurance quote.
+    status: str = "alive"
+
+    @property
+    def collapsed(self) -> bool:
+        return self.status == "collapsed"
 
 
 @dataclass
@@ -69,6 +81,7 @@ class InsuranceQuote:
     premium_usd: float
     explanation: str
     is_stub: bool = False
+    drop_half_prob: float | None = None   # P(price halves, or the token dies, within `days`)
 
     @property
     def available(self) -> bool:
@@ -131,9 +144,14 @@ class ExitWarning:
     short: str = ""
 
 
+def chance(p: float, fmt) -> str:
+    """Format any probability without ever claiming certainty: "<1%" ... ">99%"."""
+    return ">99%" if p >= 0.995 else "<1%" if p < 0.005 else fmt(p)
+
+
 def survival_chance(p: float, fmt) -> str:
     """Format a survival probability; a finite cohort never justifies printing 100% or 0%."""
-    return ">99%" if p >= 0.995 else "<1%" if p < 0.005 else fmt(p)
+    return chance(p, fmt)
 
 
 def to_dict(obj) -> dict:

@@ -11,7 +11,7 @@ from html import escape, unescape
 
 from .. import cg, watcher
 from ..contracts import (DDMemo, ExitWarning, Holding, InsuranceQuote, MoveNote, Source,
-                         SurvivalOdds, TokenRef, survival_chance)
+                         SurvivalOdds, TokenRef, chance)
 from ..moves._common import fmt_price, fmt_usd, short_addr
 from .tools import PriceVerdict, WalletReport, pct, usd
 
@@ -176,35 +176,53 @@ def token_head(t: TokenRef) -> str:
     return token_name(t) + extra + (f" · {esc(t.network)}" if t.network != "solana" else "")
 
 
+_SERIOUS = ("mint authority", "freeze authority", "top-10 holders own", "volume looks fake")
+
+
+def level(p30: float) -> str:
+    """Colour for the chance of losing half (or dying) in 30 days, explained in /help."""
+    return "🟢" if p30 < 0.10 else "🟡" if p30 < 0.30 else "🔴"
+
+
 def risk_dot(o: SurvivalOdds | None) -> str:
-    """Colour by the chance of lasting 30 more days (explained in /help)."""
-    if o is None or not o.conditional_alive:
-        return "🔴" if o is not None and o.collapsed else "⚪"
-    p = o.conditional_alive.get(30, min(o.conditional_alive.values()))
-    return "🟢" if p >= 0.9 else "🟡" if p >= 0.6 else "🔴"
+    if o is None or o.status in ("pegged", "unknown"):
+        return "⚪"
+    if o.status in ("dead", "collapsed"):
+        return "🔴"
+    flags = [f.lower() for f in o.hazard_flags]
+    if any("honeypot" in f for f in flags):
+        return "🔴"
+    if not o.conditional_alive:
+        return "⚪"
+    dot = level(o.drop_half.get(30, 1 - o.conditional_alive.get(30, min(o.conditional_alive.values()))))
+    return "🟡" if dot == "🟢" and any(f.startswith(_SERIOUS) for f in flags) else dot
 
 
 # first words of a model flag -> what the headline says. Anything else is only in the details.
 _SHORT_FLAGS = [
     ("already collapsed", "Down 99%+ from its peak, still trading"),
-    ("already dead", "Already dead by our rule"),
-    ("low confidence", "No comparable history, so no odds"),
-    ("geckoterminal flags this token as a honeypot", "Flagged as a honeypot"),
+    ("dead right now", "Almost no trading for a week or more"),
+    ("already 98.", "Already down 98%+: a small further fall counts as dying"),
+    ("low confidence", "Nothing comparable to judge it by"),
+    ("no odds: the price moved", "Looks like a stablecoin, so no odds"),
+    ("no odds", "Nothing comparable to judge it by"),
+    ("geckoterminal flags this token as a honeypot", "Flagged as a honeypot: you may not be able to sell"),
     ("mint authority", "More supply can still be minted"),
     ("freeze authority", "Tokens can be frozen"),
+    ("volume looks fake", "Volume looks fake"),
     ("top-10 holders own", None),                       # keeps its number
-    ("only ", "Very new, so the odds are rough"),
+    ("under a day old", "Very new, so the odds are rough"),
     ("cohort is solana launches", "Odds come from Solana launches"),
-    ("data gap", "Some data was missing, so the odds are rough"),
 ]
 
 
 def short_flags(flags: list[str]) -> list[str]:
-    out = []
+    out, left = [], list(flags)
     for prefix, text in _SHORT_FLAGS:
-        for f in flags:
+        for f in left:
             if f.lower().startswith(prefix):
-                say = text or f.split(" (snapshot)")[0]
+                left.remove(f)                        # one line per flag, its most specific one
+                say = text or f
                 out.append("⚠️ " + esc(say[:1].upper() + say[1:]))
                 break
     return out
@@ -223,8 +241,17 @@ def shorten(bullet: str, limit: int = 110) -> str:
     return esc(text) + (f' (<a href="{href.group(1)}">source</a>)' if href else "")
 
 
-def survival_line(o: SurvivalOdds) -> str:
-    return " · ".join(f"{k}d <b>{esc(survival_chance(v, pct))}</b>" for k, v in sorted(o.conditional_alive.items()))
+def odds_line(d: dict[int, float]) -> str:
+    return " · ".join(f"{k}d <b>{esc(chance(v, whole))}</b>" for k, v in sorted(d.items()))
+
+
+def whole(p: float) -> str:
+    return f"{p * 100:.0f}%"
+
+
+def odds_lines(o: SurvivalOdds) -> list[str]:
+    dies = {k: 1 - v for k, v in o.conditional_alive.items()}
+    return ([f"📉 Halves or dies: {odds_line(o.drop_half)}"] if o.drop_half else []) + [f"💀 Dies: {odds_line(dies)}"]
 
 
 def age(days: float) -> str:
@@ -234,14 +261,13 @@ def age(days: float) -> str:
 # --------------------------------------------------------------------------- objects
 
 def _odds_details(o: SurvivalOdds) -> list[str]:
-    size, label = o.curve_size or o.cohort_size, o.curve_label or o.cohort_label
-    lines = [f"Compared with: {esc(label)}" + (f" ({size:,} tokens)" if size and not o.curve_label else "")]
+    lines = []
+    if o.conditional_alive:
+        lines += [f"Based on {o.cohort_size:,} past tokens that looked like this: {esc(o.cohort_label)}.",
+                  "\"Dies\" = a week with almost no trading, or down 99% from its peak."]
     if o.alive_at:
-        lines.append("Alive at " + " · ".join(f"day {k}: {pct(v)}" for k, v in sorted(o.alive_at.items())))
-    if o.median_lifespan_days is not None:
-        lines.append(f"Median lifespan: {o.median_lifespan_days:g} days")
-    if o.conditional_alive and o.curve_label:
-        lines.append(f"This token's odds are based on {esc(o.cohort_label)}")
+        lines.append(f"For scale, {esc(o.curve_label or o.cohort_label)} still trading: "
+                     + " · ".join(f"day {k} {pct(v)}" for k, v in sorted(o.alive_at.items())))
     lines += [f"• {esc(f)}" for f in o.hazard_flags]
     return lines
 
@@ -249,18 +275,17 @@ def _odds_details(o: SurvivalOdds) -> list[str]:
 def render_odds(o: SurvivalOdds) -> str:
     short = [badge(o) + f"{risk_dot(o)} {token_head(o.token)}"]
     if o.conditional_alive:
-        short += ["Chance it survives the next", survival_line(o)]
-    if o.alive_at.get(90) is not None and not o.curve_label:   # the curve is about tokens like this one
-        short.append(f"{'Only ' if 0.005 <= o.alive_at[90] < 0.5 else ''}{esc(survival_chance(o.alive_at[90], pct))} of similar launches last 90 days")
+        short += odds_lines(o)
     short.append(f"Age: {age(o.age_days)}")
     short += short_flags(o.hazard_flags)[:3]
     return with_details(short, _odds_details(o) + [sources_block(o.sources)])
 
 
 def risk_level(p: float, days: int) -> str:
-    """Same colours as risk_dot. A short window is judged by its 30-day pace, a long one by its own total."""
-    p = max(p, 1 - (1 - min(p, 1.0)) ** (30 / days))
-    return "🟢 Low risk" if p <= 0.1 else "🟡 Medium risk" if p <= 0.4 else "🔴 High risk"
+    """p = chance of halving (or dying) in `days`. A short window is judged by its 30-day pace,
+    a long one by its own total."""
+    dot = level(max(p, 1 - (1 - min(p, 1.0)) ** (30 / days)))
+    return dot + {"🟢": " Low risk", "🟡": " Medium risk", "🔴": " High risk"}[dot]
 
 
 def out_of(p: float) -> str:
@@ -276,16 +301,16 @@ def render_quote(q: InsuranceQuote) -> str:
     if not q.available:   # never show the placeholder $0 premium / 0% as if they were odds
         return "\n".join([badge(q) + f"🛡 {token_head(q.token)}", f"<b>No quote.</b> {esc(q.refusal)}"])
     short = [badge(q) + f"🛡 {token_head(q.token)}"]
-    if q.explanation.startswith("Uninsurable"):        # dead now: death_prob is a rule, not a count of tokens
-        short.append("🔴 <b>Not insurable:</b> already dead by our rule")
-    else:
-        short.append(f"{risk_level(q.death_prob, q.days)}: {out_of(q.death_prob)} chance it dies within "
-                     f"{q.days} day{'' if q.days == 1 else 's'}")
-        short.append(f"<b>Not insurable:</b> the fee would be the full {dollars(q.coverage_usd)}"
-                     if q.premium_usd >= q.coverage_usd else
-                     f"If insurance existed, covering {dollars(q.coverage_usd)} would cost about <b>{usd(q.premium_usd)}</b>")
-    short.append("\"Died\" = down 99% from its peak, or almost no trading for a week."
-              + ("" if q.premium_usd >= q.coverage_usd else " It can still drop a lot without dying."))
+    window = f"{q.days} day{'' if q.days == 1 else 's'}"
+    halves = q.death_prob if q.drop_half_prob is None else q.drop_half_prob
+    short.append(f"{risk_level(halves, q.days)}: {out_of(q.death_prob)} chance it dies within {window}")
+    if q.drop_half_prob is not None:
+        short.append(f"Far more likely: it loses half its value ({chance(halves, whole)})"
+                     if halves > 2 * q.death_prob else f"Chance it loses half or dies: {chance(halves, whole)}")
+    short.append(f"<b>Not insurable:</b> the fee would be the full {dollars(q.coverage_usd)}"
+                 if q.premium_usd >= q.coverage_usd else
+                 f"If insurance existed, covering {dollars(q.coverage_usd)} against dying would cost about <b>${q.premium_usd:,.2f}</b>")
+    short.append("\"Dies\" = down 99% from its peak, or almost no trading for a week.")
     return with_details(short, [esc(q.explanation)])
 
 
@@ -310,12 +335,15 @@ def render_memo(m: DDMemo) -> str:
     if price := fact("Price"):
         short.append(f"{esc(price)}" + (f" ({esc(change)} today)" if change else ""))
     if o and o.conditional_alive:
-        short.append("Survives: " + survival_line(o))
+        short += odds_lines(o)
+    elif o is None:
+        short.append("Odds unavailable right now")
     flags = sorted((f for f in m.facts if f.label.startswith("Red flag: ")),
                    key=lambda f: _flag_rank(f.label.removeprefix("Red flag: ")))
     short.append("")
+    if o and not o.conditional_alive:
+        short += [x.replace("⚠️", "🚩" if o.status in ("dead", "collapsed") else "ℹ️") for x in short_flags(o.hazard_flags)[:1]]
     if o and o.collapsed:
-        short.append("🚩 Down 99%+ from its peak")
         flags = [f for f in flags if "Far below ATH" not in f.label]
     for f in flags[:4]:
         say = f.value.replace("non-LP ", "")
@@ -324,7 +352,7 @@ def render_memo(m: DDMemo) -> str:
         short.append(f"🚩 {esc(say[:1].upper() + say[1:])}")
     if len(flags) > 4:
         short.append(f"+{len(flags) - 4} more in details")
-    if not flags and not (o and o.collapsed):
+    if not flags and not (o and o.status in ("dead", "collapsed")):
         short.append("✅ No red flags found" if m.facts else "No market data found")
     stats = [x for x in (join(("Cap ", (fact("Market cap") or "").split(" (")[0]), ("Liquidity ", fact("DEX liquidity"))),
                          join(("Holders ", fact("Holders")), ("Top 10 own ", "" if any("Concentrated" in f.label for f in flags)
@@ -344,7 +372,7 @@ def render_move(n: MoveNote) -> str:
     short += [shorten(b) for b in bullets[:3]] or ["No clear reason found in the data."]
     more = bullets + [d for d in drivers if d.split(" (<a")[0] not in "\n".join(bullets)]
     if n.survival_context:
-        more.append(f"Survival: {esc(n.survival_context)}")
+        more.append(f"Odds: {esc(n.survival_context)}")
     return with_details(short, more + [sources_block(n.sources)]) if more else "\n".join(short)
 
 
@@ -364,11 +392,37 @@ def render_warning(w: ExitWarning) -> str:
          sources_block(w.sources)])
 
 
-def render_collapse(w: ExitWarning) -> str:
-    return "\n".join([
-        badge(w) + f"💥 {token_name(w.token)} <b>COLLAPSED</b>",
-        esc(w.reason[:1].upper() + w.reason[1:]) + ".",
-        f"<i>Last alert for this one. Wallet {esc(short_addr(w.wallet))}</i>"])
+def render_crash(a) -> str:
+    """watcher.Alert of kind "crash" or "drained"."""
+    w = a.warning
+    what, _, left = w.reason.partition("; ")
+    icon, word = ("💥", "CRASHED") if a.kind == "crash" else ("🚱", "LIQUIDITY DRAINED")
+    up = lambda x: esc(x[:1].upper() + x[1:])  # noqa: E731
+    return "\n".join(x for x in [
+        badge(w) + f"{icon} {token_name(w.token)} <b>{word}</b>", up(what) + ".", up(left) + "." if left else "",
+        f"<i>Wallet {esc(short_addr(w.wallet))}</i>"] if x)
+
+
+def render_riskier(alerts: list) -> str:
+    """One message for every holding that got riskier in this scan."""
+    short = [badge(*(a.warning for a in alerts))
+             + ("<b>A holding got riskier</b>" if len(alerts) == 1 else f"<b>{len(alerts)} holdings got riskier</b>")]
+    more = []
+    for a in alerts[:10]:
+        w = a.warning
+        short.append(f"{_SEVERITY_ICON[w.severity]} {token_name(w.token)} {money(a.value_usd)}: {_why(w)}")
+        more.append(f"{token_name(w.token)}: {esc(w.reason)}")
+    if len(alerts) > 10:
+        short.append(f"+{len(alerts) - 10} more, see /watch")
+    return with_details(short, more + [f"Wallet <code>{esc(alerts[0].warning.wallet)}</code>"])
+
+
+def render_blind(wallet: str, minutes: int | None) -> str:
+    w = esc(short_addr(wallet))
+    if minutes is None:
+        return f"📡 I can see wallet {w} again."
+    return (f"📡 I haven't been able to check wallet {w} for {minutes} min, so you may miss a crash. "
+            "I'll tell you when it works again.")
 
 
 def _row(items: list[Holding], limit: int = 8) -> str:
@@ -396,14 +450,14 @@ def render_wallet(r: WalletReport) -> str:
         if len(risky) > 8:
             short.append(f"+{len(risky) - 8} more in details")
     if fine:
-        short += ["", "✅ Looks fine: " + _row(fine)]
+        short += ["", "✅ No warning signs: " + _row(fine)]
     if unchecked:
         short += ["", "▫️ Not checked: " + _row(unchecked, 4)]
     more = [f"{_SEVERITY_ICON[w.severity]} <b>{esc(w.severity.upper())}</b> {token_name(w.token)}: {esc(w.reason)}"
             for w in r.warnings]
     if unchecked:
-        more.append("Not checked: SOL, stablecoins, and anything past your "
-                    f"{watcher.MAX_CHECKED} biggest tokens.")
+        more.append("Not checked: SOL, stablecoins, anything past your "
+                    f"{watcher.MAX_CHECKED} biggest tokens, and tokens CoinGecko had no answer for.")
     if r.hidden:
         more.append(f"Ignoring {r.hidden} holding{'s' if r.hidden != 1 else ''} under "
                     f"${watcher.MIN_VALUE_USD:g} or with no price.")

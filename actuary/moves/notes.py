@@ -19,7 +19,7 @@ SYSTEM = """You write "why did it move" notes for a Telegram crypto bot.
 Rules:
 - Use ONLY the facts given. Every number you write must appear verbatim in the input. Do not compute new numbers, do not estimate, do not predict prices.
 - Telegram legacy Markdown: *bold*, _italic_, [text](url). No headings, no tables, no HTML.
-- Format: first line is the headline in bold (symbol, move, window, price). Then 3-5 bullet lines starting with "• ", most important driver first, each ending with its source as an inline link [source](url) using the url given for that fact. Then one line starting with "_Survival:_" restating the survival context if present.
+- Format: first line is the headline in bold (symbol, move, window, price). Then 3-5 bullet lines starting with "• ", most important driver first, each ending with its source as an inline link [source](url) using the url given for that fact. Then one line starting with "_Odds:_" restating the survival context if present.
 - Say plainly when the move looks token-specific versus sector-wide, but only if the facts show it.
 - Under 900 characters. No financial advice, no emojis."""
 
@@ -66,7 +66,7 @@ def template(event: MoveEvent, drivers: list[Fact], survival: str | None) -> str
     if len(drivers) == 0:
         lines.append("• No driver found in CoinGecko / GeckoTerminal data for this window.")
     if survival:
-        lines.append(f"_Survival:_ {md(survival)}")
+        lines.append(f"_Odds:_ {md(survival)}")
     return "\n".join(lines)
 
 

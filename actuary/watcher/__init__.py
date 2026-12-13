@@ -1,65 +1,57 @@
-"""Wallet watcher and exit warnings (owned by the `moves` session).
+"""Wallet watcher: what a wallet holds, how risky it looks, and what just went wrong.
 
-Public API (signatures are a contract; keep them):
-    get_holdings(wallet: str, network: str = "solana") -> list[Holding]
-    check_wallet(wallet: str, network: str = "solana") -> list[ExitWarning]
+    get_holdings(wallet, network="solana") -> list[Holding]
+    check_wallet(wallet, network="solana") -> list[ExitWarning]     the /watch summary
+    scan_wallet(wallet, network, memory, now) -> Scan               the background alerts
 
-Holdings: SPL balances via Solana JSON-RPC `getTokenAccountsByOwner` (Token and
-Token-2022 programs) plus native SOL, on SOLANA_RPC_URL or the public mainnet RPC.
-Prices: /onchain/simple/networks/solana/token_price (100 mints per request), then
-/simple/token_price/solana for mints GeckoTerminal does not price (e.g. USDC).
-Symbols: /onchain/networks/solana/tokens/multi (30 per request) for priced holdings.
+Holdings: SPL balances via Solana JSON-RPC (Token and Token-2022) plus native SOL, on
+SOLANA_RPC_URL or the public RPC. Prices: CoinGecko onchain (100 mints per request), then
+CoinGecko listed prices. Symbols and total liquidity: tokens/multi (30 per request).
 
-check_wallet: one ExitWarning per checked holding (value >= MIN_VALUE_USD, not SOL
-or a stablecoin, largest MAX_CHECKED by value), sorted exit > warn > watch.
-Inputs per holding:
-  p7, p30   P(dead within 7 / 30 days | alive today) = 1 - survival conditional_alive
-  age       days since the token's oldest pool opened
-  vol/peak  yesterday's volume / peak daily volume (top pool, last 90 days)
-  drawdown  1 - price / highest price (top pool, last 90 days)
-  liquidity summed reserve of pools where the token is base; trend = change vs the
-            oldest snapshot we stored in the last 7 days (data/watcher/liquidity.json)
+Level of one holding (any one trigger sets it):
+  exit   60%+ chance it dies within 7 days | almost no trading for a week
+         | liquidity under $1k | liquidity down 50%+ against the last week
+  warn   35%+ chance it dies within 7 days | 60%+ chance it halves within 30 days
+         | liquidity under $10k | liquidity down 25%+ | already 99%+ below its peak
+  watch  none of these
 
-Thresholds (any one trigger sets the level):
-  exit   p7 >= 0.60 | liquidity < $1k | liquidity trend <= -50%
-         | (age >= 3d and vol/peak <= 0.05 and drawdown >= 0.90)
-  warn   p7 >= 0.35 | p30 >= 0.60 | liquidity < $10k | liquidity trend <= -25%
-         | (age >= 3d and vol/peak <= 0.20) | drawdown >= 0.70
-         | already 99%+ below its all-time peak but still trading (no p7/p30 then)
-  watch  everything else that was checked
-Volume-vs-peak is ignored before day 3 (launch-day peaks always fade).
-Volume-vs-peak alone never warns when P(dead within 30 days) < 5%: it only sees the top
-pool, while the survival odds of listed coins already use volume from every venue.
-Established tokens (liquidity >= $2M and age >= 180d) are capped at "watch".
+Background scan, per wallet and token (state in data/watcher/memory.json):
+  - every scan reads only prices and liquidity, in batches (about 3 requests a wallet)
+  - CRASH alert when the price is half or less of its high of the last 24 hours, or the price
+    is gone and so is the liquidity. Checked against the token's pools first, so a gap or a
+    bad tick in the price feed stays silent. Says so again only if it halves once more.
+  - DRAINED alert when liquidity halves within a day
+  - RISKIER alert when a holding's level gets worse than anything already reported. The full
+    check costs about 5 requests, so it runs every RECHECK hours, or at once after a fall of
+    25%+ in price or liquidity. What /watch already showed is not repeated.
 """
 from __future__ import annotations
 
+import logging
+import time
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
 from .. import cg, survival
 from ..config import DATA_DIR
-from ..contracts import ExitWarning, Holding, Source, TokenRef
-from ..moves._common import (cget, fmt_age, fmt_pct, fmt_pct_prob, fmt_usd, hours_since, num, parse_ts, read_json,
-                             write_json)
+from ..contracts import ExitWarning, Holding, Source, TokenRef, chance
+from ..moves._common import cget, fmt_age, fmt_pct, fmt_pct_prob, fmt_usd, hours_since, num, parse_ts, read_json, write_json
 from . import rpc
+
+log = logging.getLogger(__name__)
 
 MIN_VALUE_USD = 10.0      # smaller (or unpriced) holdings are dust: not shown, checked or alerted on
 MAX_CHECKED = 15
-MAX_PRICED_MINTS = 300
+MAX_LISTED_LOOKUPS = 300  # unpriced mints tried on the second price source (50 per request)
 
-EXIT_P7, WARN_P7, WARN_P30 = 0.60, 0.35, 0.60
+EXIT_P7, WARN_P7, WARN_HALF30 = 0.60, 0.35, 0.60
 EXIT_LIQ_USD, WARN_LIQ_USD = 1_000.0, 10_000.0
 EXIT_LIQ_TREND, WARN_LIQ_TREND = -0.50, -0.25
-EXIT_VOL_VS_PEAK, WARN_VOL_VS_PEAK = 0.05, 0.20
-EXIT_DRAWDOWN, WARN_DRAWDOWN = 0.90, 0.70
-SAFE_P30 = 0.05
-MIN_AGE_FOR_VOLUME_DAYS = 3.0
-ESTABLISHED_LIQ_USD, ESTABLISHED_AGE_DAYS = 2_000_000.0, 180.0
 LIQ_TREND_LOOKBACK = timedelta(days=7)
 
 KNOWN = {
     rpc.WSOL_MINT: ("SOL", "Solana", "solana"),
-    "EPjFWdd5AufqSSqeM2qN1xDKfzNfY4tT6D2AaMwh9i3K": ("USDC", "USD Coin", "usd-coin"),
+    "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v": ("USDC", "USDC", "usd-coin"),
     "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB": ("USDT", "Tether", "tether"),
 }
 EXCLUDED = set(KNOWN) | {
@@ -67,16 +59,23 @@ EXCLUDED = set(KNOWN) | {
     "2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo",  # PYUSD
 }
 LIQ_PATH = DATA_DIR / "watcher" / "liquidity.json"
-SEEN_PATH = DATA_DIR / "watcher" / "seen.json"     # holdings worth watching at the last scan
+MEMORY_PATH = DATA_DIR / "watcher" / "memory.json"
 
-COLLAPSE_DROP = 0.50                    # price fall from the remembered high that counts as a collapse
-COLLAPSE_HIGH_WINDOW = timedelta(hours=24)
-SEEN_TTL = timedelta(days=7)            # forget holdings not seen for this long
-NO_PRICE_SCANS = 3                      # scans in a row without a price before we call it dead (API gaps)
+HALVED = 0.50                           # price (or liquidity) against its 24h high that counts as a crash
+HIGH_WINDOW = timedelta(hours=24)
+RECHECK = timedelta(hours=6)            # full risk check of an unchanged holding
+RECHECK_MOVE = 0.75                     # price or liquidity at this share of the last check: check again now
+CALM = timedelta(days=3)                # a level must stay better this long before getting worse is news again
+FORGET = timedelta(days=7)              # holdings not seen for this long
 SEVERITY_ORDER = {"exit": 0, "warn": 1, "watch": 2}
 
 
 # ---------------------------------------------------------------- holdings
+
+_ever_priced: set[str] = set()
+_no_price: dict[str, float] = {}        # mint -> when we last found no price anywhere
+NO_PRICE_RETRY_S = 6 * 3600
+
 
 def _price_onchain(mints: list[str]) -> dict[str, float]:
     out: dict[str, float] = {}
@@ -100,10 +99,10 @@ def _price_listed(mints: list[str]) -> dict[str, float]:
     return out
 
 
-def _metadata(mints: list[str]) -> dict[str, dict]:
+def _metadata(mints: list[str], ttl: float = 600) -> dict[str, dict]:
     out: dict[str, dict] = {}
     for i in range(0, len(mints), 30):
-        d = cget(f"/onchain/networks/solana/tokens/multi/{','.join(mints[i:i + 30])}", ttl=600)
+        d = cget(f"/onchain/networks/solana/tokens/multi/{','.join(mints[i:i + 30])}", ttl=ttl)
         for x in d.get("data") or []:
             a = x.get("attributes") or {}
             out[a.get("address")] = a
@@ -117,14 +116,17 @@ def get_holdings(wallet: str, network: str = "solana") -> list[Holding]:
     sol = rpc.sol_balance(wallet)
     if sol > 0:
         balances[rpc.WSOL_MINT] = balances.get(rpc.WSOL_MINT, 0.0) + sol
-    mints = sorted(balances, key=lambda m: (m not in KNOWN, m))[:MAX_PRICED_MINTS]
-    prices = _price_onchain(mints) if mints else {}
-    missing = [m for m in mints if m not in prices]
+    mints = sorted(balances, key=lambda m: (m not in KNOWN, m))
+    ask = [m for m in mints if m in _ever_priced or time.time() - _no_price.get(m, 0) > NO_PRICE_RETRY_S]
+    prices = _price_onchain(ask) if ask else {}
+    missing = [m for m in ask if m not in prices][:MAX_LISTED_LOOKUPS]
     if missing:
         try:
             prices.update(_price_listed(missing))
-        except Exception:
+            _no_price.update({m: time.time() for m in missing if m not in prices})
+        except cg.CoinGeckoError:
             pass
+    _ever_priced.update(prices)
     valued = [m for m in mints if m in prices and balances[m] * prices[m] >= MIN_VALUE_USD and m not in KNOWN]
     meta = _metadata(valued) if valued else {}
     holdings = []
@@ -145,7 +147,7 @@ def is_dust(h: Holding) -> bool:
     return h.value_usd is None or h.value_usd < MIN_VALUE_USD
 
 
-# ---------------------------------------------------------------- pattern
+# ---------------------------------------------------------------- one token
 
 def _liq_trend(address: str, liquidity: float | None, now: datetime) -> tuple[float | None, datetime | None]:
     """Store a snapshot and return (change vs oldest snapshot within the lookback, its time)."""
@@ -160,222 +162,334 @@ def _liq_trend(address: str, liquidity: float | None, now: datetime) -> tuple[fl
     if not rows or now - datetime.fromisoformat(rows[-1][0]) >= timedelta(minutes=30):
         rows.append([now.isoformat(), liquidity])
     snaps[address] = rows
-    write_json(LIQ_PATH, snaps)
+    try:
+        write_json(LIQ_PATH, snaps)
+    except OSError:          # a locked file must not hide a drained pool
+        pass
     return trend, base_at
 
 
+def _pools(token: TokenRef, ttl: float) -> list[dict]:
+    """Pools where the token is the base; [] when CoinGecko knows none. Raises on an outage."""
+    try:
+        d = cget(f"/onchain/networks/{token.network}/tokens/{token.address}/pools", {"page": 1}, ttl=ttl)
+    except cg.CoinGeckoError as e:
+        if e.not_found:
+            return []
+        raise
+    return [p for p in d.get("data") or [] if ((((p.get("relationships") or {}).get("base_token") or {}).get("data") or {})
+                                               .get("id", "")).split("_", 1)[-1] == token.address]
+
+
+def _reserve(pool: dict) -> float:
+    return num(pool["attributes"].get("reserve_in_usd")) or 0.0
+
+
 def token_pattern(token: TokenRef, now: datetime | None = None) -> dict:
-    """age_days, liquidity_usd, liq_trend, vol_vs_peak, drawdown, pool (address) for a Solana token."""
+    """age_days, liquidity_usd, liq_trend, pool (address of the biggest one)."""
     now = now or datetime.now(timezone.utc)
-    d = cget(f"/onchain/networks/{token.network}/tokens/{token.address}/pools", {"page": 1}, ttl=600)
-    pools = d.get("data") or []
-    based = [p for p in pools if ((((p.get("relationships") or {}).get("base_token") or {}).get("data") or {})
-                                  .get("id", "")).split("_", 1)[-1] == token.address]
+    pools = _pools(token, ttl=600)
     ages = [h for p in pools if (h := hours_since(parse_ts(p["attributes"].get("pool_created_at")), now)) is not None]
     out = {"age_days": max(ages) / 24 if ages else None, "liquidity_usd": None, "liq_trend": None,
-           "liq_trend_since": None, "vol_vs_peak": None, "peak_volume": None, "last_volume": None,
-           "drawdown": None, "pool": None}
-    if not based:
-        return out
-    out["liquidity_usd"] = sum(num(p["attributes"].get("reserve_in_usd")) or 0 for p in based)
-    top = max(based, key=lambda p: num(p["attributes"].get("reserve_in_usd")) or 0)
-    out["pool"] = top["attributes"]["address"]
-    out["liq_trend"], out["liq_trend_since"] = _liq_trend(token.address, out["liquidity_usd"], now)
-    o = cget(f"/onchain/networks/{token.network}/pools/{out['pool']}/ohlcv/day", {"limit": 90}, ttl=1800)
-    candles = sorted(((o.get("data") or {}).get("attributes") or {}).get("ohlcv_list") or [], key=lambda c: -c[0])
-    if len(candles) >= 2:
-        full = candles[1:]
-        peak = max(c[5] for c in full)
-        out["peak_volume"], out["last_volume"] = peak, full[0][5]
-        out["vol_vs_peak"] = full[0][5] / peak if peak > 0 else None
-    if candles:
-        high = max(c[2] for c in candles)
-        price = num(top["attributes"].get("base_token_price_usd")) or candles[0][4]
-        out["drawdown"] = max(0.0, 1 - price / high) if high > 0 else None
+           "liq_trend_since": None, "pool": None}
+    if pools:
+        out["liquidity_usd"] = sum(map(_reserve, pools))
+        out["pool"] = max(pools, key=_reserve)["attributes"]["address"]
+        out["liq_trend"], out["liq_trend_since"] = _liq_trend(token.address, out["liquidity_usd"], now)
     return out
 
 
-# ---------------------------------------------------------------- assessment
-
-def assess(p7: float | None, p30: float | None, pat: dict, collapsed: bool = False) -> tuple[str, list[str]]:
-    """Severity and the triggers that set it. Pure function (see thresholds in the module doc)."""
-    age, liq, trend = pat.get("age_days"), pat.get("liquidity_usd"), pat.get("liq_trend")
-    vvp, dd = pat.get("vol_vs_peak"), pat.get("drawdown")
-    vol_ok = vvp is not None and age is not None and age >= MIN_AGE_FOR_VOLUME_DAYS
-    exit_t, warn_t = [], ["collapsed"] if collapsed else []
-    if p7 is not None and p7 >= EXIT_P7:
-        exit_t.append("p7")
-    elif p7 is not None and p7 >= WARN_P7:
-        warn_t.append("p7")
-    if p30 is not None and p30 >= WARN_P30:
-        warn_t.append("p30")
-    if liq is not None and liq < EXIT_LIQ_USD:
-        exit_t.append("liquidity")
-    elif liq is not None and liq < WARN_LIQ_USD:
-        warn_t.append("liquidity")
-    if trend is not None and trend <= EXIT_LIQ_TREND:
-        exit_t.append("liq_trend")
-    elif trend is not None and trend <= WARN_LIQ_TREND:
-        warn_t.append("liq_trend")
-    if vol_ok and vvp <= EXIT_VOL_VS_PEAK and dd is not None and dd >= EXIT_DRAWDOWN:
-        exit_t.append("volume+drawdown")
-    elif vol_ok and vvp <= WARN_VOL_VS_PEAK:
-        warn_t.append("volume")
-    if dd is not None and dd >= WARN_DRAWDOWN and "volume+drawdown" not in exit_t:
-        warn_t.append("drawdown")
-    if warn_t == ["volume"] and p30 is not None and p30 < SAFE_P30:
-        warn_t = []
-    sev = "exit" if exit_t else "warn" if warn_t else "watch"
-    established = liq is not None and liq >= ESTABLISHED_LIQ_USD and age is not None and age >= ESTABLISHED_AGE_DAYS
-    if established and sev != "watch":
-        return "watch", ["established"] + exit_t + warn_t
-    return sev, exit_t + warn_t
+def assess(p7: float | None, half30: float | None, pat: dict, status: str = "alive") -> tuple[str, list[str]]:
+    """Severity and the triggers that set it. Pure function (thresholds in the module doc)."""
+    liq, trend = pat.get("liquidity_usd"), pat.get("liq_trend")
+    exit_t, warn_t = ["dead"] if status == "dead" else [], ["collapsed"] if status == "collapsed" else []
+    if p7 is not None and p7 >= WARN_P7:
+        (exit_t if p7 >= EXIT_P7 else warn_t).append("p7")
+    elif half30 is not None and half30 >= WARN_HALF30:
+        warn_t.append("half30")
+    if liq is not None and liq < WARN_LIQ_USD:
+        (exit_t if liq < EXIT_LIQ_USD else warn_t).append("liquidity")
+    if trend is not None and trend <= WARN_LIQ_TREND:
+        (exit_t if trend <= EXIT_LIQ_TREND else warn_t).append("liq_trend")
+    return "exit" if exit_t else "warn" if warn_t else "watch", exit_t + warn_t
 
 
-def _dead_pct(p: float) -> str:
-    return "<1%" if 0 < p < 0.005 else fmt_pct_prob(p)
-
-
-def _reason(token: TokenRef, sev: str, triggers: list[str], pat: dict, p7: float | None, p30: float | None,
-            odds) -> str:
+def _reason(pat: dict, odds) -> str:
     parts = []
     if pat.get("age_days") is not None:
-        parts.append(f"day {pat['age_days']:.0f}")
-    if pat.get("vol_vs_peak") is not None:
-        parts.append(f"top-pool volume yesterday {fmt_usd(pat['last_volume'])} = {fmt_pct_prob(pat['vol_vs_peak'])} "
-                     f"of peak day {fmt_usd(pat['peak_volume'])}")
+        parts.append(f"{fmt_age(pat['age_days'] * 24)} old")
     if pat.get("liquidity_usd") is not None:
         liq = f"liquidity {fmt_usd(pat['liquidity_usd'])}"
         if pat.get("liq_trend") is not None:
             liq += f" ({fmt_pct(pat['liq_trend'] * 100)} since {fmt_age(hours_since(pat['liq_trend_since']))} ago)"
         parts.append(liq)
-    if pat.get("drawdown") is not None:
-        parts.append(f"price {fmt_pct(-pat['drawdown'] * 100)} from 90-day high")
-    if p7 is not None:
-        surv = f"similar tokens: {_dead_pct(p7)} dead within 7 days"
-        if p30 is not None:
-            surv += f", {_dead_pct(p30)} within 30"
-        if odds is not None and odds.is_stub:
-            surv += " [preliminary survival model]"
-        parts.append(surv)
-    if "collapsed" in triggers:
-        parts.append("already 99%+ below its all-time peak but still trading: a past loss, not a forecast")
-    if "established" in triggers:
-        parts.append("established token, capped at watch")
-    return "; ".join(parts) or "no pattern data"
+    if odds.conditional_alive:
+        for what, d in (("halved or died", odds.drop_half), ("died", {k: 1 - v for k, v in odds.conditional_alive.items()})):
+            if d:
+                parts.append(f"of {odds.cohort_size:,} past tokens like it, "
+                             + ", ".join(f"{chance(v, fmt_pct_prob)} {what} within {k} days" for k, v in sorted(d.items())))
+    else:
+        parts.append(odds.cohort_label)
+    if odds.is_stub:
+        parts.append("[preliminary survival model]")
+    return "; ".join(parts)
 
 
-def _short(triggers: list[str], pat: dict, p30: float | None, p7: float | None) -> str:
+def _short(triggers: list[str], pat: dict, p7: float | None, half30: float | None) -> str:
     """The two strongest triggers in a few words ("" when nothing fired)."""
-    def down(x: float) -> str:
-        return f"{x * 100:.0f}%"
     text = {
-        "p7": lambda: f"{_dead_pct(p7)} chance it dies in 7 days",
-        "p30": lambda: f"{_dead_pct(p30)} chance it dies in 30 days",
+        "dead": lambda: "almost no trading for a week",
+        "p7": lambda: f"{chance(p7, fmt_pct_prob)} chance it dies in 7 days",
         "liquidity": lambda: f"only {fmt_usd(pat['liquidity_usd'])} liquidity",
-        "liq_trend": lambda: f"liquidity down {down(-pat['liq_trend'])} this week",
-        "volume+drawdown": lambda: f"main pool volume gone, price down {down(pat['drawdown'])}",
+        "liq_trend": lambda: f"liquidity down {-pat['liq_trend'] * 100:.0f}% this week",
         "collapsed": lambda: "99%+ below its all-time high",
-        "drawdown": lambda: f"price down {down(pat['drawdown'])} in 90 days",
-        "volume": lambda: f"main pool volume down {down(1 - pat['vol_vs_peak'])}",
+        "half30": lambda: f"{chance(half30, fmt_pct_prob)} chance it halves in 30 days",
     }
-    picked = [k for k in text if k in triggers]
-    if "p7" in picked and "p30" in picked:
-        picked.remove("p30")
-    return ", ".join(text[k]() for k in picked[:2])
+    return ", ".join(text[k]() for k in [k for k in text if k in triggers][:2])
 
 
 def check_holding(wallet: str, h: Holding) -> ExitWarning:
+    """Full check of one holding. Raises when CoinGecko can't be reached: "could not check" is
+    neither a warning nor an all-clear."""
     t = h.token
-    odds = None
-    try:
-        odds = survival.get_survival_odds(t)
-    except Exception:
-        pass
-    cond = (odds.conditional_alive if odds else {}) or {}
-    dead = {int(d): round(1 - float(p), 4) for d, p in sorted(cond.items())}
-    p7, p30 = dead.get(7), dead.get(30)
-    try:
-        pat = token_pattern(t)
-    except Exception:
-        pat = {}
-    sev, triggers = assess(p7, p30, pat, bool(odds and odds.collapsed))
+    odds = survival.get_survival_odds(t)
+    pat = token_pattern(t)
+    dead = {int(d): round(1 - float(p), 4) for d, p in sorted(odds.conditional_alive.items())}
+    p7, half30 = dead.get(7), odds.drop_half.get(30)
+    sev, triggers = assess(p7, half30, pat, odds.status)
     sources = [Source(f"{t.symbol or t.address} on GeckoTerminal", cg.token_page(t.network, t.address))]
     if pat.get("pool"):
-        sources.append(Source("top pool (volume, price history)", cg.pool_page(t.network, pat["pool"])))
-    if odds:
-        sources += list(odds.sources)
-    return ExitWarning(token=t, wallet=wallet, severity=sev, reason=_reason(t, sev, triggers, pat, p7, p30, odds),
-                       prob_dead_within=dead, sources=sources, is_stub=False,
-                       short="" if sev == "watch" else _short(triggers, pat, p30, p7))
+        sources.append(Source("biggest pool", cg.pool_page(t.network, pat["pool"])))
+    return ExitWarning(token=t, wallet=wallet, severity=sev, reason=_reason(pat, odds), prob_dead_within=dead,
+                       sources=sources + list(odds.sources), is_stub=odds.is_stub, short=_short(triggers, pat, p7, half30))
 
 
-def check_wallet(wallet: str, network: str = "solana") -> list[ExitWarning]:
-    holdings = get_holdings(wallet, network)
-    todo = [h for h in holdings if not is_dust(h)
-            and h.token.address not in EXCLUDED][:MAX_CHECKED]
-    warnings = [check_holding(wallet, h) for h in todo]
-    warnings.sort(key=lambda w: SEVERITY_ORDER[w.severity])
-    return warnings
+def _outage(e: Exception) -> bool:
+    return isinstance(e, (cg.DataUnavailable, cg.CoinGeckoError))
 
 
-# ---------------------------------------------------------------- collapses
-
-def _dollars(x: float) -> str:
-    return "under $0.01" if x < 0.01 else f"${x:,.2f}"
+def _worth_checking(holdings: list[Holding]) -> list[Holding]:
+    return [h for h in holdings if not is_dust(h) and h.token.address not in EXCLUDED][:MAX_CHECKED]
 
 
-def find_collapses(wallet: str, network: str, holdings: list[Holding],
-                   now: datetime | None = None) -> list[ExitWarning]:
-    """Holdings that were worth watching at an earlier scan and have since crashed into dust.
+def check_wallet(wallet: str, network: str = "solana", holdings: list[Holding] | None = None) -> list[ExitWarning]:
+    """One ExitWarning per holding that could be checked, riskiest first. Holdings missing from the
+    result were not checked. Raises only when none could be."""
+    todo = _worth_checking(get_holdings(wallet, network) if holdings is None else holdings)
+    out, failed = [], None
+    for h in todo:
+        try:
+            out.append(check_holding(wallet, h))
+        except Exception as e:
+            if not _outage(e):
+                raise
+            failed = e
+    if failed and not out:
+        raise failed
+    return sorted(out, key=lambda w: SEVERITY_ORDER[w.severity])
 
-    Dust is skipped everywhere else, so without this a token that rugs between two scans
-    would go silent. Reports each crash once. Not reported: tokens sold or moved out (balance
-    down by more than half), holdings that merely drifted under the limit, and short price gaps.
-    Call once per scan: it updates SEEN_PATH."""
+
+# ---------------------------------------------------------------- background scan
+
+@dataclass
+class Alert:
+    kind: str                 # "crash" | "drained" | "riskier"
+    warning: ExitWarning      # reason/short already say what happened
+    value_usd: float | None = None
+
+
+@dataclass
+class Scan:
+    holdings: list[Holding] = field(default_factory=list)
+    alerts: list[Alert] = field(default_factory=list)
+
+
+def load_memory() -> dict:
+    return read_json(MEMORY_PATH, {})
+
+
+def save_memory(memory: dict) -> None:
+    write_json(MEMORY_PATH, memory)
+
+
+def _t(x: str) -> datetime:
+    return datetime.fromisoformat(x)
+
+
+def _note(rec: dict, name: str, value: float, now: datetime) -> None:
+    """Remember a price or liquidity reading as [time, value] points, about one an hour for a day.
+    A rise only counts once two readings in a row show it, so one bad tick can't fake a crash later."""
+    rows = rec.setdefault(name, [])
+    steady = min(rec.get(name + "_last", value), value)
+    rec[name + "_last"] = value
+    if rows and steady >= rows[-1][1]:
+        rows[-1] = [now.isoformat(), steady]          # still at (or above) this point: move it forward
+    elif not rows or now - _t(rows[-1][0]) >= timedelta(hours=1):
+        rows.append([now.isoformat(), steady])
+    rec[name] = [r for r in rows if now - _t(r[0]) <= HIGH_WINDOW] or rows[-1:]
+
+
+def _high(rec: dict, name: str, now: datetime) -> tuple[float, str] | None:
+    """(highest value, how long ago) over the last day, or the last reading if that is older."""
+    rows = rec.get(name) or []
+    recent = [r for r in rows if now - _t(r[0]) <= HIGH_WINDOW] or rows[-1:]
+    if not recent:
+        return None
+    at, value = max(recent, key=lambda r: r[1])
+    return value, fmt_age(max(hours_since(_t(at), now), 1 / 60))
+
+
+def _restart(rec: dict, name: str, value: float, now: datetime) -> None:
+    rec.update({name: [[now.isoformat(), value]], name + "_last": value})
+
+
+def _money(x: float) -> str:
+    return "under $0.01" if x < 0.01 else f"${x:,.2f}" if x < 1000 else f"${x:,.0f}"
+
+
+def scan_wallet(wallet: str, network: str, memory: dict, now: datetime | None = None) -> Scan:
+    """Compare the wallet with what `memory` remembers and return what just went wrong. Updates
+    `memory` in place: the caller saves it after the alerts are safely queued."""
     now = now or datetime.now(timezone.utc)
-    state = read_json(SEEN_PATH, {})
     key = f"{network}:{wallet}"
-    before, after, out = state.get(key, {}), {}, []
-    for h in holdings:
-        t = h.token
-        if t.address in EXCLUDED:
+    scan = Scan(get_holdings(wallet, network))        # may raise: then nothing is remembered or lost
+    first_scan = key not in memory
+    known: dict[str, dict] = memory.setdefault(key, {})
+    live = {h.token.address: h for h in scan.holdings if h.token.address not in EXCLUDED}
+    reserves = _reserves([a for a, h in live.items() if not is_dust(h)], network)
+    checkable = {h.token.address for h in _worth_checking(scan.holdings)}
+
+    for a, h in live.items():
+        if a not in known and is_dust(h):
             continue
-        prev = before.get(t.address)
-        if prev and now - datetime.fromisoformat(prev["seen"]) > SEEN_TTL:
-            prev = None
-        if not is_dust(h):
-            price = h.value_usd / h.amount
-            high, high_at = price, now.isoformat()
-            if prev and prev["high"] > price and now - datetime.fromisoformat(prev["high_at"]) <= COLLAPSE_HIGH_WINDOW:
-                high, high_at = prev["high"], prev["high_at"]
-            after[t.address] = {"symbol": t.symbol, "name": t.name, "coingecko_id": t.coingecko_id,
-                                "amount": h.amount, "high": high, "high_at": high_at,
-                                "seen": now.isoformat(), "no_price": 0}
-            continue
-        if not prev or h.amount < prev["amount"] * 0.5:
-            continue
-        was = prev["high"] * h.amount
-        ago = fmt_age(hours_since(datetime.fromisoformat(prev["high_at"]), now))
-        if h.value_usd is None:
-            if prev["no_price"] + 1 < NO_PRICE_SCANS:
-                after[t.address] = {**prev, "no_price": prev["no_price"] + 1}
-                continue
-            reason = f"this holding was worth {_dollars(was)} {ago} ago and no longer has a market price"
-        else:
-            drop = 1 - h.value_usd / was
-            if drop < COLLAPSE_DROP:
-                continue
-            reason = f"this holding went from {_dollars(was)} to {_dollars(h.value_usd)} in {ago} ({fmt_pct(-drop * 100)})"
-        token = TokenRef(network=network, address=t.address, symbol=t.symbol or prev["symbol"],
-                         name=t.name or prev["name"], coingecko_id=t.coingecko_id or prev["coingecko_id"])
-        out.append(ExitWarning(token=token, wallet=wallet, severity="exit", reason=reason, prob_dead_within={},
-                               sources=[Source(f"{token.symbol or token.address} on GeckoTerminal",
-                                               cg.token_page(network, t.address))], is_stub=False))
-    state[key] = after
-    write_json(SEEN_PATH, {k: v for k, v in state.items() if k == key or any(
-        now - datetime.fromisoformat(r["seen"]) <= SEEN_TTL for r in v.values())})
+        rec = known.setdefault(a, {"seen": now.isoformat(), "new": True})
+        t = h.token = TokenRef(network, a, h.token.symbol or rec.get("symbol"), h.token.name or rec.get("name"),
+                               h.token.coingecko_id or rec.get("coingecko_id"))
+        if now - _t(rec["seen"]) > FORGET:
+            rec.clear()
+            rec["new"] = True
+        rec.update(symbol=t.symbol, name=t.name, coingecko_id=t.coingecko_id, seen=now.isoformat())
+        try:
+            alert = _crash(wallet, h, rec, now) or _drained(wallet, h, rec, reserves.get(a), now)
+            if not alert and a in checkable:
+                alert = _riskier(wallet, h, rec, now, first_scan)
+        except Exception as e:
+            if not _outage(e):                        # one odd token must not cost the others their alerts
+                log.exception("scan of %s failed", a)
+            continue                                  # look again next scan, nothing was forgotten
+        if alert:
+            scan.alerts.append(alert)
+    for a in [a for a, r in known.items() if now - _t(r["seen"]) > FORGET]:
+        del known[a]
+    return scan
+
+
+def _reserves(mints: list[str], network: str) -> dict[str, float]:
+    """Total liquidity per token, 30 per request."""
+    out = {}
+    for m, a in _metadata(mints, ttl=60).items():
+        if (v := num(a.get("total_reserve_in_usd"))) is not None:
+            out[m] = v
     return out
 
 
-__all__ = ["get_holdings", "check_wallet", "find_collapses", "is_dust", "MIN_VALUE_USD"]
+def _warn(wallet: str, t: TokenRef, reason: str, short: str) -> ExitWarning:
+    return ExitWarning(token=t, wallet=wallet, severity="exit", reason=reason, prob_dead_within={}, is_stub=False, short=short,
+                       sources=[Source(f"{t.symbol or t.address} on GeckoTerminal", cg.token_page(t.network, t.address))])
+
+
+def _crash(wallet: str, h: Holding, rec: dict, now: datetime) -> Alert | None:
+    price = h.value_usd / h.amount if h.value_usd is not None else None
+    seen = _high(rec, "price", now)
+    if seen is None or seen[0] * h.amount < MIN_VALUE_USD or (price is not None and price > HALVED * seen[0]):
+        if price is not None:
+            _note(rec, "price", price, now)
+        return None
+    high, ago = seen
+    # Looks like a crash. Ask the pools before saying so.
+    pools = _pools(h.token, ttl=0)
+    liquidity = sum(map(_reserve, pools))
+    pool_price = num(max(pools, key=_reserve)["attributes"].get("base_token_price_usd")) if pools else None
+    before = _high(rec, "liq", now)                   # a pool that was always tiny has not "gone"
+    gone = liquidity < EXIT_LIQ_USD and (before is None or liquidity <= HALVED * before[0])
+    if not gone and (pool_price is None or pool_price > HALVED * high * 1.1):
+        return None                                   # a gap or a bad tick: the pools say it is fine
+    if price is None and not gone:
+        price = pool_price
+    gone = liquidity < EXIT_LIQ_USD
+    was = _money(high * h.amount)
+    if price is None:
+        short = f"your {was} has no market price any more"
+    else:
+        short = f"your {was} is now {_money(price * h.amount)} ({fmt_pct((price / high - 1) * 100)} in {ago})"
+    left = (f"only {fmt_usd(liquidity)} of liquidity left, so you may not be able to sell" if gone
+            else f"{fmt_usd(liquidity)} of liquidity left")
+    # Start again from here: the next alert needs another halving. Nothing left, nothing more to say.
+    _restart(rec, "price", price or 0.0, now)
+    _restart(rec, "liq", liquidity, now)
+    rec.update(level="exit", level_at=now.isoformat(), crashed_at=now.isoformat())
+    return Alert("crash", _warn(wallet, h.token, f"{short}; {left}", short), h.value_usd)
+
+
+def _drained(wallet: str, h: Holding, rec: dict, liquidity: float | None, now: datetime) -> Alert | None:
+    if liquidity is None:
+        return None
+    seen = _high(rec, "liq", now)
+    if seen is None or seen[0] < EXIT_LIQ_USD or liquidity > HALVED * seen[0]:
+        _note(rec, "liq", liquidity, now)
+        return None
+    high, ago = seen
+    liquidity = max(liquidity, sum(map(_reserve, _pools(h.token, ttl=0))))
+    if liquidity > HALVED * high * 1.1:
+        return None                                   # the pools disagree: a bad reading
+    reason = f"liquidity fell from {fmt_usd(high)} to {fmt_usd(liquidity)} in {ago}, so selling may get hard"
+    _restart(rec, "liq", liquidity, now)
+    rec.update(level="exit", level_at=now.isoformat())
+    return Alert("drained", _warn(wallet, h.token, reason, reason), h.value_usd)
+
+
+def _riskier(wallet: str, h: Holding, rec: dict, now: datetime, first_scan: bool) -> Alert | None:
+    price = h.value_usd / h.amount
+    checked = rec.get("checked")
+    fell = checked and (price <= RECHECK_MOVE * checked["price"]
+                        or (rec.get("liq_last") or 0) < RECHECK_MOVE * (checked["liq"] or 0))
+    if checked and not fell and now - _t(checked["at"]) < RECHECK:
+        return None
+    w = check_holding(wallet, h)
+    rec["checked"] = {"at": now.isoformat(), "price": price, "liq": rec.get("liq_last")}
+    new, before = rec.pop("new", False), rec.get("level", "watch")
+    worse = SEVERITY_ORDER[w.severity] < SEVERITY_ORDER[before]
+    if not worse:
+        if w.severity == before:
+            rec["level_at"] = now.isoformat()         # still as bad: keep remembering that we said so
+        elif now - _t(rec.get("level_at", now.isoformat())) > CALM:
+            rec.update(level=w.severity, level_at=now.isoformat())
+        return None
+    rec.update(level=w.severity, level_at=now.isoformat())
+    if first_scan or (new and w.severity != "exit"):
+        return None                                   # /watch just showed it; a new buy is only news if it looks bad
+    return Alert("riskier", w, h.value_usd)
+
+
+def big_moves(memory: dict, wallets: list[tuple[str, str]], events: list, now: datetime | None = None) -> list:
+    """The detected moves worth a message: one per token and direction a day, unless it has since
+    grown by half again, and none right after a crash alert (which already said it)."""
+    now = now or datetime.now(timezone.utc)
+    said: dict = memory.setdefault("moves", {})
+    for k in [k for k, r in said.items() if now - _t(r["at"]) > HIGH_WINDOW]:
+        del said[k]
+    out = []
+    for e in events:
+        a, up = e.token.address, e.pct_change > 0
+        recs = [memory.get(f"{n}:{w}", {}).get(a, {}) for w, n in wallets]
+        if not up and any("crashed_at" in r and now - _t(r["crashed_at"]) <= HIGH_WINDOW for r in recs):
+            continue
+        prev = said.get(f"{a}:{'up' if up else 'down'}")
+        if prev and abs(e.pct_change) < 1.5 * prev["size"]:
+            continue
+        said[f"{a}:{'up' if up else 'down'}"] = {"at": now.isoformat(), "size": abs(e.pct_change)}
+        out.append(e)
+    return out
+
+
+__all__ = ["get_holdings", "check_wallet", "scan_wallet", "big_moves", "load_memory", "save_memory", "is_dust", "MIN_VALUE_USD"]

@@ -36,7 +36,7 @@ TOP_POOL_TTL_H = 24.0
 # Base assets that are never "the token that moved".
 SKIP_ADDRESSES = {
     "So11111111111111111111111111111111111111112",   # wSOL
-    "EPjFWdd5AufqSSqeM2qN1xDKfzNfY4tT6D2AaMwh9i3K",  # USDC
+    "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",  # USDC
     "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",  # USDT
 }
 

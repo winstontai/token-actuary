@@ -22,7 +22,7 @@ TENEO = "9TgEPgYkzwYHfm4fE7wuuYCqg5pAtKnb1dpq9pLgPCZZ"
 
 def fake_odds(token: TokenRef) -> SurvivalOdds:
     return SurvivalOdds(token=token, cohort_label="test cohort", cohort_size=1234, alive_at={30: 0.3, 90: 0.12},
-                        median_lifespan_days=8.0, age_days=2.0, conditional_alive={7: 0.6, 30: 0.33},
+                        median_lifespan_days=8.0, age_days=2.0, conditional_alive={7: 0.6, 30: 0.33}, drop_half={7: 0.5, 30: 0.8},
                         hazard_flags=["mint live"], sources=[Source("cohort", "https://www.geckoterminal.com/solana/pools")])
 
 
@@ -110,8 +110,8 @@ def test_memo_shape(replay, name, address):
     fx = replay(name)
     m = dd.build_memo(fx["query"], fx["network"])
     assert not m.is_stub and m.token.address == address
-    assert m.markdown.startswith("*Survival (")                 # survival line first
-    assert "12% were alive at 90 days" in m.markdown.split("\n")[0]
+    assert m.markdown.startswith("*Odds (")                 # survival line first
+    assert "1,234 past tokens" in m.markdown.split("\n")[0]
     assert "nsurance" not in m.markdown and m.quote.premium_usd == 400.0
     assert len(m.markdown) < 4096                              # one Telegram message
     for f in m.facts:                                          # every figure has a source
@@ -160,7 +160,24 @@ def test_survival_failure_still_builds_memo(replay, monkeypatch):
         raise RuntimeError("model not loaded")
     monkeypatch.setattr(dd.survival, "get_survival_odds", boom)
     m = dd.build_memo("BONK")
-    assert m.survival is None and m.markdown.startswith("*Survival (BONK):* odds unavailable")
+    assert m.survival is None and m.markdown.startswith("*Odds (BONK):* unavailable")
+
+
+def test_memo_leads_with_halving(replay):
+    replay("bonk")
+    first = dd.build_memo("BONK").markdown.split("\n")
+    assert "halves" in first[1] and "80% within 30 days" in first[1] and "67% within 30 days" in first[2]
+
+
+@pytest.mark.parametrize("value, found", [(True, True), ("yes", True), (False, False), ("no", False), ("unknown", None)])
+def test_honeypot_values_the_api_sends(value, found):
+    from actuary.survival import model
+    assert model.is_honeypot({"is_honeypot": value}) is found
+
+
+def test_wrapped_sol_is_solana():
+    from actuary.survival import WSOL, COIN_OF
+    assert COIN_OF[WSOL] == "solana"
 
 
 def test_stub_survival_is_labelled(replay, monkeypatch):
@@ -188,7 +205,7 @@ def test_llm_body_used_when_it_only_uses_given_facts(replay, monkeypatch):
         return good
     monkeypatch.setattr(llm, "write", fake_write)
     md, how = memo.render(snap, fake_odds(snap.token), [], None)
-    assert how == "llm" and md.endswith(good) and md.startswith("*Survival")
+    assert how == "llm" and md.endswith(good) and md.startswith("*Odds")
     assert seen["effort"] == "low" and price.value in seen["user"]
 
 

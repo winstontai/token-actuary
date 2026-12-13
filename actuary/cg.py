@@ -23,9 +23,20 @@ MIN_INTERVAL = 1.0 / float(os.environ.get("CG_MAX_RPS", "4"))
 
 
 class CoinGeckoError(RuntimeError):
+    """status is the HTTP code, or 0 when CoinGecko did not answer at all."""
+
     def __init__(self, status: int, path: str, body: str):
         super().__init__(f"CoinGecko {status} on {path}: {body[:200]}")
         self.status = status
+
+    @property
+    def not_found(self) -> bool:
+        """CoinGecko answered that it does not know this token/pool (as opposed to an outage)."""
+        return self.status in (400, 404, 422)
+
+
+class DataUnavailable(RuntimeError):
+    """CoinGecko could not be reached, so nothing can be said right now. Never turn this into odds."""
 
 
 def get(path: str, params: dict[str, Any] | None = None, retries: int = 4) -> Any:
@@ -38,7 +49,13 @@ def get(path: str, params: dict[str, Any] | None = None, retries: int = 4) -> An
             if wait > 0:
                 time.sleep(wait)
             _last_call = time.monotonic()
-        r = _session.get(BASE + path, params=params, headers=headers, timeout=30)
+        try:
+            r = _session.get(BASE + path, params=params, headers=headers, timeout=30)
+        except requests.RequestException as e:          # timeout or dropped connection
+            if attempt < min(retries, 2):
+                time.sleep(2 ** attempt)
+                continue
+            raise CoinGeckoError(0, path, f"no answer ({type(e).__name__})") from None
         if r.status_code == 200:
             return r.json()
         if r.status_code in (429, 500, 502, 503, 504) and attempt < retries:

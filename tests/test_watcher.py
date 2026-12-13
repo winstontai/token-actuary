@@ -39,10 +39,10 @@ def _shift(obj, delta: timedelta):
     return obj
 
 
-def _odds(p7_alive=0.8, p30_alive=0.6, stub=False):
+def _odds(p7_alive=0.8, p30_alive=0.6, stub=False, half30=0.5):
     return lambda t: SurvivalOdds(token=t, cohort_label="test cohort", cohort_size=500, alive_at={30: 0.3},
                                   median_lifespan_days=9.0, age_days=10.0,
-                                  conditional_alive={7: p7_alive, 30: p30_alive},
+                                  conditional_alive={7: p7_alive, 30: p30_alive}, drop_half={7: 0.3, 30: half30},
                                   sources=[Source("cohort table", "coingecko-api:/onchain/pools/megafilter")],
                                   is_stub=stub)
 
@@ -104,42 +104,48 @@ def test_check_wallet(wallet):
     assert rpc.WSOL_MINT not in by                         # SOL / stables are not checked
     assert all(w.is_stub is False and w.wallet == wallet for w in ws)
     assert all(w.prob_dead_within == {7: 0.2, 30: 0.4} for w in ws)
-    # GODS: day ~67, yesterday's volume ~1% of its peak day, price ~-87% from high -> warn
-    g = by[GODS]
-    assert g.severity == "warn" and "of peak day" in g.reason and "from 90-day high" in g.reason
-    assert any("geckoterminal.com/solana/pools/" in s.url for s in g.sources)
-    # SPCX: deep liquidity, volume 35% of peak, -18% from high: nothing triggers
-    assert by[SPCX].severity == "watch"
-    # BEATDOG: day 1, $14k liquidity: volume-vs-peak is not judged yet
-    assert by[BEATDOG].severity == "watch" and "day 1" in by[BEATDOG].reason
+    assert by[GODS].severity == "watch"
+    assert any("geckoterminal.com/solana/pools/" in s.url for s in by[GODS].sources)
+    assert "halved or died within 30 days" in by[GODS].reason
     order = {"exit": 0, "warn": 1, "watch": 2}
     assert [order[w.severity] for w in ws] == sorted(order[w.severity] for w in ws)
 
 
 def test_check_wallet_high_hazard_marks_exit(wallet, monkeypatch):
     monkeypatch.setattr(survival, "get_survival_odds", _odds(p7_alive=0.3, p30_alive=0.1, stub=True))
-    ws = watcher.check_wallet(wallet)
-    gods = next(w for w in ws if w.token.address == GODS)
-    assert gods.severity == "exit" and gods.prob_dead_within[7] == 0.7
+    gods = next(w for w in watcher.check_wallet(wallet) if w.token.address == GODS)
+    assert gods.severity == "exit" and gods.prob_dead_within[7] == 0.7 and "70% chance it dies" in gods.short
     assert "[preliminary survival model]" in gods.reason
-    spcx = next(w for w in ws if w.token.address == SPCX)   # $5M liquidity, ~183 days: established
-    assert spcx.severity == "watch" and "established" in spcx.reason
+
+
+def test_a_token_that_could_not_be_checked_is_left_out_not_called_fine(wallet, monkeypatch):
+    ok = _odds()
+
+    def flaky(t):
+        if t.address == GODS:
+            raise cg.DataUnavailable("down")
+        return ok(t)
+    monkeypatch.setattr(survival, "get_survival_odds", flaky)
+    assert GODS not in [w.token.address for w in watcher.check_wallet(wallet)]
+
+    def down(t):
+        raise cg.DataUnavailable("down")
+    monkeypatch.setattr(survival, "get_survival_odds", down)
+    with pytest.raises(cg.DataUnavailable):
+        watcher.check_wallet(wallet)
 
 
 def test_assess_thresholds():
     a = watcher.assess
+    assert a(0.1, 0.2, {}) == ("watch", [])
     assert a(0.1, 0.2, {"liquidity_usd": 500.0})[0] == "exit"
-    assert a(0.65, None, {})[0] == "exit"
-    assert a(0.4, None, {})[0] == "warn"
-    assert a(None, 0.65, {})[0] == "warn"
-    young = {"age_days": 1.0, "vol_vs_peak": 0.01, "drawdown": 0.5, "liquidity_usd": 50_000.0}
-    assert a(0.1, 0.2, young)[0] == "watch"                 # launch-day peak always fades
-    old = {**young, "age_days": 10.0}
-    assert a(0.1, 0.2, old)[0] == "warn"
-    assert a(0.1, 0.2, {**old, "drawdown": 0.95})[0] == "exit"
+    assert a(0.1, 0.2, {"liquidity_usd": 5_000.0})[0] == "warn"
+    assert a(0.65, None, {})[0] == "exit" and a(0.4, None, {})[0] == "warn"
+    assert a(None, 0.65, {}) == ("warn", ["half30"])
     assert a(0.1, 0.2, {"liquidity_usd": 60_000.0, "liq_trend": -0.6})[0] == "exit"
-    big = {"liquidity_usd": 5e6, "age_days": 400.0, "liq_trend": -0.3}
-    assert a(0.9, 0.9, big) == ("watch", ["established", "p7", "p30", "liq_trend"])
+    # an old token with millions in its pools is not excused from a drained pool
+    assert a(0.01, 0.1, {"liquidity_usd": 2.1e6, "age_days": 900.0, "liq_trend": -0.79})[0] == "exit"
+    assert a(None, None, {}, "dead") == ("exit", ["dead"]) and a(None, None, {}, "collapsed")[0] == "warn"
 
 
 def test_liquidity_trend_snapshots(tmp_path, monkeypatch):
@@ -155,13 +161,12 @@ def test_liquidity_trend_snapshots(tmp_path, monkeypatch):
 def test_collapsed_token_warns_without_fake_probabilities(wallet, monkeypatch):
     def fallen(t):
         o = _odds()(t)
-        o.conditional_alive, o.collapsed = {}, True
+        o.conditional_alive, o.drop_half, o.status, o.cohort_label = {}, {}, "collapsed", "no comparison: 99.6% below its peak"
         return o
     monkeypatch.setattr(survival, "get_survival_odds", fallen)
     by = {w.token.address: w for w in watcher.check_wallet(wallet)}
     assert by[GODS].severity == "warn" and by[GODS].prob_dead_within == {}
-    assert "past loss" in by[GODS].reason and "dead within" not in by[GODS].reason
-    assert watcher.assess(None, None, {"liquidity_usd": 500.0}, True)[0] == "exit"   # other triggers still work
+    assert "99.6% below its peak" in by[GODS].reason and "past tokens like it" not in by[GODS].reason
 
 
 def test_check_wallet_skips_holdings_under_ten_dollars(wallet, monkeypatch):
@@ -172,62 +177,156 @@ def test_check_wallet_skips_holdings_under_ten_dollars(wallet, monkeypatch):
     assert all(value[a] >= 10 for a in checked)
 
 
-# ---------------------------------------------------------------- collapses
+# ---------------------------------------------------------------- background scan
 
 T0 = datetime(2026, 12, 1, tzinfo=timezone.utc)
 
 
+class Market:
+    """A one-token wallet whose price, pools and odds the test controls."""
+
+    def __init__(self, monkeypatch):
+        self.memory, self.checks = {}, 0
+        self.price, self.liquidity, self.amount, self.level = 50.0, 400_000.0, 100.0, "watch"
+        self.pool_price = None                     # None: the pools agree with the price feed
+        self.pools_down = False
+        self.pool_liquidity = None
+        monkeypatch.setattr(watcher, "get_holdings", self._holdings)
+        monkeypatch.setattr(watcher, "_reserves", lambda mints, net: {m: self.liquidity for m in mints})
+        monkeypatch.setattr(watcher, "_pools", self._pools)
+        monkeypatch.setattr(watcher, "check_holding", self._check)
+
+    def _holdings(self, wallet, network):
+        value = None if self.price is None else self.price * self.amount
+        symbol = "RUG" if value and value >= 10 else None       # dust carries no metadata
+        return [Holding(TokenRef("solana", "RUGmint", symbol=symbol), self.amount, value)] if self.amount else []
+
+    def _pools(self, token, ttl):
+        if self.pools_down:
+            raise cg.CoinGeckoError(500, "/pools", "down")
+        price = self.price if self.pool_price is None else self.pool_price
+        liq = self.liquidity if self.pool_liquidity is None else self.pool_liquidity
+        return [{"attributes": {"reserve_in_usd": str(liq), "base_token_price_usd": price and str(price)}}]
+
+    def _check(self, wallet, h):
+        self.checks += 1
+        return watcher.ExitWarning(token=h.token, wallet=wallet, severity=self.level, reason="r", prob_dead_within={},
+                                   sources=[], is_stub=False, short="s")
+
+    def scan(self, minutes, **now):
+        self.__dict__.update(now)
+        return [(a.kind, a.warning) for a in
+                watcher.scan_wallet("W", "solana", self.memory, T0 + timedelta(minutes=minutes)).alerts]
+
+
 @pytest.fixture
-def scan(monkeypatch, tmp_path):
-    """scan(minutes, value, amount) -> collapse warnings for a one-token wallet."""
-    monkeypatch.setattr(watcher, "SEEN_PATH", tmp_path / "seen.json")
-
-    def go(minutes, value, amount=100.0, symbol="RUG"):
-        held = [] if amount == 0 else [Holding(TokenRef("solana", "RUGmint", symbol=symbol), amount, value)]
-        return watcher.find_collapses("W", "solana", held, T0 + timedelta(minutes=minutes))
-    return go
+def market(monkeypatch):
+    return Market(monkeypatch)
 
 
-def test_collapse_is_reported_once_with_the_remembered_name(scan):
-    assert scan(0, 500.0) == []
-    (w,) = scan(10, 0.5, symbol=None)                      # dust has no metadata any more
-    assert w.severity == "exit" and w.token.symbol == "RUG" and w.prob_dead_within == {}
-    assert "$500.00 to $0.5" in w.reason and "10 min" in w.reason and "-99.9%" in w.reason
-    assert scan(20, 0.5) == []
+def test_big_holding_crash_is_reported_once(market):
+    """$5,000 -> $50 used to stay silent because $50 is not dust."""
+    assert market.scan(0) == [] and market.scan(10) == []
+    ((kind, w),) = market.scan(20, price=0.5, liquidity=200.0)
+    assert kind == "crash" and w.severity == "exit" and w.token.symbol == "RUG"
+    assert "$5,000 is now $50.00" in w.reason and "-99.0%" in w.reason and "may not be able to sell" in w.reason
+    assert all(market.scan(20 + 10 * i) == [] for i in range(1, 200))              # a day and a half of silence
 
 
-def test_crash_over_several_scans_is_measured_from_the_high(scan):
-    scan(0, 500.0), scan(10, 12.0)                         # 12 -> 9 alone would look like a small dip
-    (w,) = scan(20, 9.0)
-    assert "$500.00" in w.reason
+def test_crash_to_dust_keeps_its_name(market):
+    market.scan(0)
+    ((_, w),) = market.scan(10, price=0.0001, liquidity=0.0)
+    assert w.token.symbol == "RUG" and "now $0.01" in w.reason
 
 
-def test_selling_or_drifting_is_not_a_collapse(scan):
-    scan(0, 500.0)
-    assert scan(10, 0.5, amount=0.1) == []                 # sold nearly all, price unchanged
-    scan(20, 500.0)
-    assert scan(30, None, amount=0) == []                  # sold everything
-    scan(40, 10.5)
-    assert scan(50, 9.5) == []                             # drifted under the limit
-    assert scan(60, 0.01) == []                            # already dust: nothing to say
+def test_slow_bleed_is_measured_from_the_days_high(market):
+    out = [market.scan(i * 60, price=50 * 0.9 ** i) for i in range(12)]
+    hit = [i for i, x in enumerate(out) if x]
+    assert hit == [7]                                                              # 0.9^7 = 48%: one alert
 
 
-def test_missing_price_needs_several_scans(scan):
-    scan(0, 500.0)
-    assert scan(10, None) == [] and scan(20, None) == []
-    assert scan(30, 500.0) == []                           # it was an API gap
-    assert scan(40, None) == [] and scan(50, None) == []
-    (w,) = scan(60, None)
-    assert "no longer has a market price" in w.reason
+def test_a_second_halving_is_news_again(market):
+    market.scan(0)
+    assert market.scan(10, price=20.0) and market.scan(20) == []
+    assert market.scan(30, price=9.0)[0][0] == "crash"
 
 
-def test_stale_memory_is_forgotten(scan):
-    scan(0, 500.0)
-    assert scan(60 * 24 * 8, 0.5) == []
+def test_price_gone_and_pool_empty_is_reported_at_once(market):
+    market.scan(0)
+    ((_, w),) = market.scan(10, price=None, liquidity=0.0)
+    assert "no market price any more" in w.reason
+    assert market.scan(20) == []
 
 
-def test_quiet_top_pool_alone_is_not_a_warning_when_odds_are_strong():
-    quiet = {"age_days": 900.0, "vol_vs_peak": 0.01, "drawdown": 0.5, "liquidity_usd": 600_000.0}
-    assert watcher.assess(0.004, 0.006, quiet)[0] == "watch"
-    assert watcher.assess(None, None, quiet)[0] == "warn"                    # no odds: keep the warning
-    assert watcher.assess(0.004, 0.006, {**quiet, "drawdown": 0.8})[0] == "warn"
+def test_price_gaps_and_bad_ticks_stay_silent(market):
+    market.scan(0)
+    assert market.scan(10, price=None, pool_price=50.0) == []                      # feed gap, pools are fine
+    assert market.scan(20, price=0.01, pool_price=50.0) == []                      # bad tick
+    assert market.scan(30, price=50.0, pool_price=None) == []
+    assert market.scan(40, price=5000.0, pool_price=50.0) == []                    # tick up...
+    assert market.scan(50, price=50.0) == []                                       # ...is not a crash back down
+
+
+def test_a_gap_in_a_token_whose_pool_was_always_tiny_is_not_a_crash(market):
+    market.scan(0, liquidity=600.0), market.scan(10)
+    assert market.scan(20, price=None, pool_price=50.0) == []
+
+
+def test_crash_during_an_outage_is_reported_afterwards(market):
+    market.scan(0)
+    assert market.scan(10, price=0.5, pools_down=True) == []
+    assert market.scan(20, pools_down=False)[0][0] == "crash"
+
+
+def test_selling_is_not_a_crash(market):
+    market.scan(0)
+    assert market.scan(10, amount=0.01) == [] and market.scan(20, amount=0) == []
+
+
+def test_drained_liquidity_is_reported_once(market):
+    market.scan(0, liquidity=10e6), market.scan(10)
+    ((kind, w),) = market.scan(20, liquidity=2.1e6)
+    assert kind == "drained" and "$10.00M to $2.10M" in w.reason
+    assert market.scan(30) == []
+
+
+def test_liquidity_the_pools_disagree_with_is_not_an_alert(market):
+    market.scan(0)
+    assert market.scan(10, liquidity=1_000.0, pool_liquidity=400_000.0) == []
+
+
+def test_unchanged_warnings_are_never_repeated(market):
+    market.level = "exit"
+    assert [x for i in range(6 * 24 * 3) if (x := market.scan(i * 10))] == []      # /watch already showed it
+    assert market.checks <= 14                                                     # and 3 days cost ~12 checks, not 432
+
+
+def test_getting_worse_is_reported_once_per_level(market):
+    said = []
+    for i, level in enumerate(["watch", "warn", "warn", "watch", "warn", "exit", "warn", "exit", "exit"]):
+        said += [w.severity for _, w in market.scan(i * 400, level=level)]
+    assert said == ["warn", "exit"]                                                # flapping is not news
+
+
+def test_a_fall_triggers_a_fresh_check_before_the_six_hours(market):
+    market.scan(0), market.scan(10)
+    assert market.checks == 1
+    market.scan(20, price=35.0)
+    assert market.checks == 2
+
+
+def test_big_moves_are_said_once_a_day_and_not_after_a_crash(market):
+    from actuary.contracts import MoveEvent
+    ev = lambda pct: MoveEvent(token=TokenRef("solana", "RUGmint"), pct_change=pct, window="1h", price_usd=1.0)  # noqa: E731
+    go = lambda minutes, pct: watcher.big_moves(market.memory, [("W", "solana")], [ev(pct)], T0 + timedelta(minutes=minutes))  # noqa: E731
+    assert go(0, 40.0) and not go(10, 41.0) and not go(60, 55.0)
+    assert go(70, 61.0)                                                            # grown by half again
+    assert go(60 * 30, 40.0)                                                       # the next day
+    market.scan(0), market.scan(10, price=0.5)
+    assert not go(20, -99.0)
+
+
+def test_real_usdc_address():
+    from actuary.moves import detect
+    usdc = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+    assert usdc in watcher.EXCLUDED and usdc in Path(detect.__file__).read_text(encoding="utf-8")

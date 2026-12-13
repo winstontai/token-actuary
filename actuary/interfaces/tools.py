@@ -21,7 +21,7 @@ from typing import Any, Callable
 
 from .. import cg, dd, moves, survival, watcher
 from ..contracts import (DDMemo, ExitWarning, Holding, InsuranceQuote, MoveNote,
-                         Source, SurvivalOdds, TokenRef, survival_chance, to_dict)
+                         Source, SurvivalOdds, TokenRef, chance, survival_chance, to_dict)
 
 log = logging.getLogger(__name__)
 
@@ -114,7 +114,7 @@ def quote_for(query: str, coverage_usd: float, days: int = 30, network: str | No
 def move_for(query: str, network: str | None = None, threshold_pct: float = 0.0) -> tuple[TokenRef, MoveNote | None]:
     """Biggest recent move for one token, explained. (token, None) when nothing moved."""
     token = resolve(query, network)
-    events = moves.detect_moves([token], threshold_pct=float(threshold_pct))
+    events = moves.detect_moves([token], threshold_pct=float(threshold_pct), dedupe=False)
     if not events:
         return token, None
     event = max(events, key=lambda e: abs(e.pct_change))
@@ -139,7 +139,7 @@ def wallet_report(wallet: str, network: str = "solana") -> WalletReport:
     n = _clean_network(network) or "solana"
     everything = watcher.get_holdings(w, n)
     kept = [h for h in everything if not watcher.is_dust(h)]
-    return WalletReport(w, n, kept, watcher.check_wallet(w, n), hidden=len(everything) - len(kept))
+    return WalletReport(w, n, kept, watcher.check_wallet(w, n, everything), hidden=len(everything) - len(kept))
 
 
 @dataclass
@@ -221,6 +221,7 @@ def get_survival_odds(query: str, network: str | None = None) -> dict:
     d = to_dict(o)
     d["display"] = {
         "alive_at": {f"day {k}": pct(v) for k, v in sorted(o.alive_at.items())},
+        "drop_half": {f"next {k} days": chance(v, pct) for k, v in sorted(o.drop_half.items())},
         "conditional_alive": {f"next {k} days": survival_chance(v, pct) for k, v in sorted(o.conditional_alive.items())},
     }
     return d
@@ -243,7 +244,8 @@ def explain_move(query: str, network: str | None = None, threshold_pct: float = 
 def insurance_quote(query: str, coverage_usd: float, days: int = 30, network: str | None = None) -> dict:
     q = quote_for(query, coverage_usd, days, network)
     d = to_dict(q)
-    d["display"] = {"death_prob": pct(q.death_prob), "premium": usd(q.premium_usd),
+    d["display"] = {"death_prob": chance(q.death_prob, pct), **({} if q.drop_half_prob is None else
+                    {"drop_half_prob": chance(q.drop_half_prob, pct)}), "premium": usd(q.premium_usd),
                     "coverage": usd(q.coverage_usd)}
     d["available"] = q.available
     if not q.available:   # placeholders must not reach an agent looking like "0% risk, free"
@@ -272,13 +274,15 @@ _N = "GeckoTerminal network id such as 'solana', 'eth', 'base', 'bsc'. Optional;
 
 DESCRIPTIONS: dict[str, str] = {
     "get_survival_odds": (
-        "Actuarial survival odds for a crypto token, from historical launch statistics. Returns the matched "
-        "cohort of similar past launches (cohort_label, cohort_size), the share still alive at day 30/90/180 "
-        "(alive_at, as fractions 0-1), median lifespan, this token's age in days, the chance it survives the "
-        "next 7/30 days given it is alive today (conditional_alive), hazard flags such as a live mint "
-        "authority, and source links. When curve_label is set, alive_at and the median describe that "
-        "broader group (curve_size tokens), while cohort_label only describes conditional_alive: never "
-        "mix the two groups' numbers. `display` holds the same odds pre-formatted as percentages. Use it "
+        "What happened to past tokens that looked like this one does today (same size, trading volume and "
+        "fall from peak; or same age and volume for new launches). Check `status` first: only 'alive' comes "
+        "with odds; 'dead' = almost no trading for 7+ days, 'collapsed' = already down 99%+, 'pegged' = "
+        "stablecoin-like, 'unknown' = nothing comparable. drop_half = chance the price halves or the token "
+        "dies within 7/30/90 days (fractions 0-1); conditional_alive = chance it is still trading then. A "
+        "token can survive and still lose most of its value, so quote drop_half, not only survival. "
+        "cohort_label/cohort_size say which past tokens both come from. alive_at and the median describe a "
+        "different, broader group (curve_label): never mix the two. hazard_flags list warnings such as a live "
+        "mint authority. `display` holds the same odds pre-formatted. Use it "
         "whenever someone asks if a long-tail token is safe, will last, or is worth buying or holding."),
     "due_diligence": (
         "Full due-diligence memo for a token: holder concentration, authorities, liquidity, socials and "
@@ -291,11 +295,14 @@ DESCRIPTIONS: dict[str, str] = {
         "threshold_pct. Use for 'why did X pump/dump?'."),
     "insurance_quote": (
         "Prices hypothetical insurance against a token dying: the probability it dies within `days` "
-        "(death_prob, 0-1) from the survival model and the premium in USD to cover `coverage_usd`. "
+        "(death_prob, 0-1) from the survival model and the premium in USD to cover `coverage_usd`. Dying means "
+        "no trading or a 99% loss; drop_half_prob is the far likelier chance of losing half. available=false "
+        "means there is no quote, never that the risk is zero. "
         "Use it to express risk in dollars ('what would it cost to insure $500 of X for 30 days?')."),
     "check_wallet": (
         "Checks a wallet's token holdings and returns exit warnings (severity watch/warn/exit, reason, "
-        "probability each token dies within N days) for holdings whose survival odds are poor. Use when "
+        "probability each token dies within N days) for the biggest holdings. A holding without an entry was "
+        "not checked, which is not an all-clear. Solana wallets only. Use when "
         "someone shares a wallet address or asks what they should sell."),
     "price_check": (
         "Pre-trade sanity check for a swap quote. Compares the quoted USD price per token with CoinGecko's "

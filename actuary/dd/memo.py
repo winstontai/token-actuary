@@ -9,9 +9,9 @@ import json
 import os
 import re
 
-from ..contracts import SurvivalOdds, survival_chance
+from ..contracts import SurvivalOdds, chance
 from .facts import SECTIONS, Snapshot
-from .fmt import age_text, esc, share, src_link
+from .fmt import esc, share, src_link
 
 TELEGRAM_LIMIT = 4000   # Telegram caps a message at 4096 chars
 MAX_BODY = 3400
@@ -20,21 +20,18 @@ MAX_BODY = 3400
 def survival_block(snap: Snapshot, odds: SurvivalOdds | None, error: str | None = None) -> str:
     sym = esc(snap.token.symbol or snap.token.name or "token")
     if odds is None:
-        return f"*Survival ({sym}):* odds unavailable ({esc(error or 'model error')})."
+        return f"*Odds ({sym}):* unavailable ({esc(error or 'model error')})."
     src = odds.sources[0].url if odds.sources else ""
-    horizon = 90 if 90 in odds.alive_at else max(odds.alive_at) if odds.alive_at else None
-    size, label = odds.curve_size or odds.cohort_size, odds.curve_label or odds.cohort_label
-    parts = [f"*Survival ({sym}):* " + (f"of {size:,} past tokens ({esc(label)})" if size else esc(label))]
-    if horizon is not None:
-        parts.append(f", {share(odds.alive_at[horizon])} were alive at {horizon} days")
-    if odds.median_lifespan_days is not None:
-        parts.append(f"; median lifespan {age_text(odds.median_lifespan_days)}")
-    parts.append(". " + src_link(src) if src else ".")
-    lines = ["".join(parts)]
+    lines = []
     if odds.conditional_alive:
-        cond = ", ".join(f"{survival_chance(p, share)} to last {d} more days" for d, p in sorted(odds.conditional_alive.items()))
-        basis = f" (based on {esc(odds.cohort_label)})" if odds.curve_label else ""
-        lines.append(f"At {age_text(odds.age_days)} old: {cond}{basis}.")
+        def row(d: dict) -> str:
+            return ", ".join(f"{chance(p, share)} within {h} days" for h, p in sorted(d.items()))
+        lines.append(f"*Odds ({sym}):* compared with {odds.cohort_size:,} past tokens that looked like it ({esc(odds.cohort_label)}).")
+        if odds.drop_half:
+            lines.append(f"- price halves, or it dies: {row(odds.drop_half)}")
+        lines.append(f"- it dies: {row({h: 1 - p for h, p in odds.conditional_alive.items()})} " + (src_link(src) if src else ""))
+    else:
+        lines.append(f"*Odds ({sym}):* none given. {esc(odds.cohort_label[:1].upper() + odds.cohort_label[1:])}.")
     for h in odds.hazard_flags[:3]:
         lines.append(f"- {esc(h)}")
     if odds.is_stub:

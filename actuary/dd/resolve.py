@@ -5,6 +5,7 @@ import re
 from dataclasses import dataclass, field
 
 from ..contracts import TokenRef
+from ..survival import COIN_OF
 from . import api
 from .fmt import num
 
@@ -77,7 +78,7 @@ def _from_address(address: str, network: str | None) -> Resolution:
         network=net, address=attrs.get("address") or address,
         symbol=(attrs.get("symbol") or (coin or {}).get("symbol") or "").upper() or None,
         name=attrs.get("name") or (coin or {}).get("name"),
-        coingecko_id=(coin or {}).get("id") or attrs.get("coingecko_coin_id")))
+        coingecko_id=COIN_OF.get(address) or (coin or {}).get("id") or attrs.get("coingecko_coin_id")))
 
 
 def _from_listed(query: str, network: str | None) -> Resolution | None:

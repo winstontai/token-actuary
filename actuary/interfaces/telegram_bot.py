@@ -13,15 +13,16 @@ import asyncio
 import functools
 import logging
 import os
+import time
 from typing import Awaitable, Callable
 
 from telegram import BotCommand, LinkPreviewOptions, Update
 from telegram.constants import ChatAction, ParseMode
-from telegram.error import InvalidToken
+from telegram.error import BadRequest, Forbidden, InvalidToken
 from telegram.ext import (Application, ApplicationBuilder, CommandHandler, ContextTypes,
                           MessageHandler, filters)
 
-from .. import moves, watcher
+from .. import cg, moves, watcher
 from ..contracts import TokenRef
 from . import render, tools
 from .agent import Agent
@@ -31,25 +32,26 @@ log = logging.getLogger(__name__)
 
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 SCAN_SECONDS = int(os.environ.get("ACTUARY_SCAN_SECONDS", "600"))
-MOVE_THRESHOLD_PCT = float(os.environ.get("ACTUARY_MOVE_THRESHOLD_PCT", "20"))
-ALERT_COOLDOWN_S = float(os.environ.get("ACTUARY_ALERT_COOLDOWN_S", str(6 * 3600)))
+MOVE_THRESHOLD_PCT = float(os.environ.get("ACTUARY_MOVE_THRESHOLD_PCT", "30"))
+BLIND_AFTER_S = 1800       # tell people when their wallet could not be read for this long
 HISTORY_TURNS = 3
 
 HELP = (
-    "<b>Token Actuary</b>\nHow long will a token last? Odds from thousands of past launches.\n\n"
+    "<b>Token Actuary</b>\nWhat happened to past tokens that looked like yours.\n\n"
     "/dd WIF \u2013 full check\n"
-    "/odds WIF \u2013 survival odds\n"
+    "/odds WIF \u2013 chance it halves or dies\n"
     "/insure WIF 500 30 \u2013 risk as a pretend insurance fee\n"
     "/price WIF 0.12 \u2013 is this swap price fair?\n"
     "/watch <code>wallet</code> \u2013 alerts for a wallet\n"
     "/watching, /unwatch \u2013 manage wallets\n\n"
-    "Chance to last 30 days: 🟢 90%+ 🟡 60%+ 🔴 less (or crashed) ⚪ unknown\n"
+    "Chance to halve or die in 30 days:\n🟢 under 10% 🟡 under 30% 🔴 more, or already crashed ⚪ unknown\n"
+    "🟢 also turns 🟡 when a few wallets own most of it, or more can be minted.\n"
     "<i>Use a ticker or a contract address. Not financial advice.</i>"
 )
 
 COMMANDS = [
     BotCommand("dd", "Due-diligence memo for a token"),
-    BotCommand("odds", "Survival odds for a token"),
+    BotCommand("odds", "Chance a token halves or dies"),
     BotCommand("insure", "Risk as a pretend fee: /insure <token> <usd> [days]"),
     BotCommand("price", "Check a swap quote: /price <token> <usd>"),
     BotCommand("watch", "Watch a wallet: /watch <wallet>"),
@@ -85,6 +87,10 @@ def guarded(fn: Handler) -> Handler:
             await fn(update, context)
         except tools.ToolInputError as exc:
             await send_html(update, f"⚠️ {render.esc(exc)}")
+        except (cg.DataUnavailable, cg.CoinGeckoError) as exc:
+            log.warning("handler %s: %s", fn.__name__, exc)
+            await send_html(update, "📡 CoinGecko isn't answering right now, so I can't check that. "
+                                    "It says nothing about the token. Try again in a few minutes.")
         except Exception:
             log.exception("handler %s failed", fn.__name__)
             await send_html(update, "😵 Something went wrong fetching that. Please try again in a minute.")
@@ -162,12 +168,16 @@ async def cmd_watch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not args:
         return await send_html(update, "Usage: /watch <code>&lt;wallet&gt; [network]</code> (default network: solana)")
     wallet = tools.clean_wallet(args[0])
-    network = (args[1] if len(args) > 1 else ("eth" if wallet.startswith("0x") else "solana")).lower()
+    network = (args[1] if len(args) > 1 else "solana").lower()
+    if wallet.startswith("0x") or network not in ("solana", "sol"):
+        return await send_html(update, "I can only watch Solana wallets for now.")
+    network = "solana"
     try:
         added = _store(context).add(update.effective_chat.id, wallet, network)
     except ValueError as exc:
         return await send_html(update, f"⚠️ {render.esc(exc)}")
-    head = f"👀 {'Watching' if added else 'Already watching'}, checked every {max(1, SCAN_SECONDS // 60)} min\n"
+    head = (f"👀 {'Watching' if added else 'Already watching'}. I look every {max(1, SCAN_SECONDS // 60)} min and "
+            "message you when something crashes, loses its liquidity or gets riskier.\n\n")
     await _typing(update, context)
     report = await asyncio.to_thread(tools.wallet_report, wallet, network)
     await send_html(update, head + render.render_wallet(report))
@@ -220,64 +230,91 @@ def _key(t: TokenRef) -> tuple[str, str]:
     return (t.network, t.address.lower())
 
 
-def scan_once(subs: dict[int, list[dict]]) -> list[tuple[int, str, str]]:
-    """Synchronous scan of every watched wallet. Returns (chat_id, alert_key, html) to send.
-    Each unique wallet and token is queried once, however many chats watch it."""
-    wallets = {(w["wallet"], w["network"]) for ws in subs.values() for w in ws}
-    warnings, holders = {}, {}            # (wallet, net) -> [ExitWarning]; token key -> {(wallet, net)}
-    collapsed: dict[tuple[str, str], list] = {}
-    tokens: dict[tuple[str, str], TokenRef] = {}
-    for wallet, network in wallets:
+def scan_once(subs: dict[int, list[dict]], memory: dict) -> tuple[list[tuple[int, str]], list[tuple[str, str]]]:
+    """Synchronous scan of every watched wallet: (messages as (chat_id, html), wallets that could not be
+    read). Each wallet and token is looked up once, however many chats watch it. Updates `memory`."""
+    wallets = sorted({(w["wallet"], w["network"]) for ws in subs.values() for w in ws})
+    scans, failed, tokens = {}, [], {}
+    for wn in wallets:
         try:
-            holdings = watcher.get_holdings(wallet, network)
-            collapsed[(wallet, network)] = watcher.find_collapses(wallet, network, holdings)
-            for h in holdings:
-                if watcher.is_dust(h):
-                    continue
-                tokens[_key(h.token)] = h.token
-                holders.setdefault(_key(h.token), set()).add((wallet, network))
-            warnings[(wallet, network)] = watcher.check_wallet(wallet, network)
-        except Exception:
-            log.exception("wallet scan failed for %s", wallet)
-    notes = []
+            scans[wn] = watcher.scan_wallet(*wn, memory)
+        except Exception as exc:
+            log.warning("wallet scan failed: %s: %s", type(exc).__name__, exc)
+            failed.append(wn)
+            continue
+        for h in scans[wn].holdings:
+            if not watcher.is_dust(h):
+                tokens.setdefault(_key(h.token), (h.token, set()))[1].add(wn)
+    for key in [k for k in memory if k.startswith("solana:") and tuple(k.split(":", 1)[::-1]) not in wallets]:
+        del memory[key]                               # nobody watches it any more
+    events, notes = [], []
     if tokens:
         try:
-            for event in moves.detect_moves(list(tokens.values()), threshold_pct=MOVE_THRESHOLD_PCT):
-                notes.append(moves.explain_move(event))
-        except Exception:
-            log.exception("move scan failed")
+            events = moves.detect_moves([t for t, _ in tokens.values()], threshold_pct=MOVE_THRESHOLD_PCT, dedupe=False)
+        except Exception as exc:
+            log.warning("move scan failed: %s: %s", type(exc).__name__, exc)
+    for e in watcher.big_moves(memory, wallets, events):
+        try:
+            notes.append(moves.explain_move(e))
+        except Exception as exc:
+            log.warning("move note failed: %s: %s", type(exc).__name__, exc)
     out = []
     for chat_id, ws in subs.items():
-        mine = {(w["wallet"], w["network"]) for w in ws}
-        for wn in mine:
-            for w in collapsed.get(wn, []):
-                out.append((chat_id, f"collapse:{w.wallet}:{w.token.address}", render.render_collapse(w)))
-            for w in warnings.get(wn, []):
-                if w.severity == "watch":   # checked and fine: not worth a message
-                    continue
-                out.append((chat_id, f"warn:{w.wallet}:{w.token.address}:{w.severity}", render.render_warning(w)))
-        for n in notes:
-            if holders.get(_key(n.event.token), set()) & mine:
-                bucket = int(n.event.pct_change // 10)
-                out.append((chat_id, f"move:{n.event.token.address}:{n.event.window}:{bucket}", render.render_move(n)))
+        mine = [(w["wallet"], w["network"]) for w in ws]
+        alerts = [a for wn in mine if wn in scans for a in scans[wn].alerts]
+        out += [(chat_id, render.render_crash(a)) for a in alerts if a.kind != "riskier"]
+        if riskier := [a for a in alerts if a.kind == "riskier"]:
+            out.append((chat_id, render.render_riskier(riskier)))
+        out += [(chat_id, render.render_move(n)) for n in notes if tokens[_key(n.event.token)][1] & set(mine)]
+    return out, failed
+
+
+def blind_notices(subs: dict[int, list[dict]], failed: list[tuple[str, str]], memory: dict,
+                  now: float) -> list[tuple[int, str]]:
+    """One message when a wallet could not be read for BLIND_AFTER_S, one when it works again."""
+    blind = memory.setdefault("blind", {})
+    out = []
+    for chat_id, ws in subs.items():
+        for w in ws:
+            k = f"{chat_id}:{w['network']}:{w['wallet']}"
+            if (w["wallet"], w["network"]) in failed:
+                rec = blind.setdefault(k, {"since": now})
+                if now - rec["since"] >= BLIND_AFTER_S and not rec.get("told"):
+                    rec["told"] = True
+                    out.append((chat_id, render.render_blind(w["wallet"], int((now - rec["since"]) // 60))))
+            elif blind.pop(k, {}).get("told"):
+                out.append((chat_id, render.render_blind(w["wallet"], None)))
     return out
 
 
 async def scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     store: SubscriptionStore = context.bot_data["store"]
-    subs = store.all()
-    if not subs:
-        return
-    alerts = await asyncio.to_thread(scan_once, subs)
-    for chat_id, key, html in alerts:
-        if not store.should_alert(chat_id, key, ALERT_COOLDOWN_S):
+    if subs := store.all():
+        memory = await asyncio.to_thread(watcher.load_memory)
+        messages, failed = await asyncio.to_thread(scan_once, subs, memory)
+        store.queue(messages + blind_notices(subs, failed, memory, time.time()))   # written down first...
+        await asyncio.to_thread(watcher.save_memory, memory)                       # ...then marked as said
+    await deliver(context.bot, store)
+
+
+async def deliver(bot, store: SubscriptionStore) -> None:
+    """Send everything waiting. What Telegram does not take stays queued for the next scan, up to a day."""
+    for chat_id, html, queued_at in store.outbox():
+        late = time.time() - queued_at
+        text = html + (f"\n<i>Sent {int(late // 60)} min late</i>" if late > 1800 else "")
+        try:
+            for part in render.chunk(text):
+                await bot.send_message(chat_id, part, parse_mode=ParseMode.HTML, link_preview_options=NO_PREVIEW)
+        except Forbidden:                             # the user blocked the bot or deleted the chat
+            log.info("chat %s is gone, no longer watching for it", chat_id)
+            store.remove(chat_id)
             continue
-        for part in render.chunk(html):
-            try:
-                await context.bot.send_message(chat_id, part, parse_mode=ParseMode.HTML,
-                                               link_preview_options=NO_PREVIEW)
-            except Exception:
-                log.exception("could not deliver alert to chat %s", chat_id)
+        except BadRequest:
+            log.exception("Telegram refused an alert for chat %s, dropping it", chat_id)
+        except Exception as exc:
+            log.warning("could not deliver to chat %s, will retry: %s", chat_id, exc)
+            continue
+        store.sent(chat_id, html)
 
 
 # --------------------------------------------------------------------------- app

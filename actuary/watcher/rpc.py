@@ -27,7 +27,13 @@ def rpc_url() -> str:
 def call(method: str, params: list, retries: int = 3):
     body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
     for attempt in range(retries + 1):
-        r = _session.post(rpc_url(), json=body, timeout=40)
+        try:
+            r = _session.post(rpc_url(), json=body, timeout=40)
+        except requests.RequestException as e:
+            if attempt < retries:
+                time.sleep(2 ** attempt)
+                continue
+            raise RpcError(f"Solana RPC {method}: no answer ({type(e).__name__})") from None
         if r.status_code == 429 or r.status_code >= 500:
             if attempt < retries:
                 time.sleep(2 ** attempt)

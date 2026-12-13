@@ -1,27 +1,31 @@
-"""Pure functions shared by the fit script and the live classifier:
-daily series from GeckoTerminal OHLCV, the death rule, and launch-trait buckets.
+"""Pure functions shared by the fit script and the live classifier.
 
-Death rule (tuned on the 2026 Solana cohort, see FINDINGS.md):
-  A "dead day" is a UTC day with traded volume < DEAD_VOLUME_USD (missing
-  candles count as $0), or whose close is <= (1 - RUG_DRAWDOWN) of the peak
-  close (peak taken only over days with real volume, so dust trades can't fake
-  a peak). A token DIES on the first day of a run of >= DEAD_RUN_DAYS
-  consecutive dead days. A token that never had a single live day dies on its
-  launch day (lifespan 0). A token whose dead run is still shorter than
-  DEAD_RUN_DAYS at the end of the data, or that is alive on the last observed
-  day, is right-censored at its last live day.
+Words used everywhere:
+  dead day   a UTC day with traded volume < DEAD_VOLUME_USD, or whose close is
+             <= (1 - RUG_DRAWDOWN) of the peak close (peak only counts days with real
+             volume, so dust trades can't fake it). On-chain, a missing candle means no
+             trades. In CoinGecko charts a missing day *between* two known days is a data
+             gap, not a death.
+  dead now   the last DEAD_RUN_DAYS complete days are all dead days. Only the recent past
+             counts: a coin that was quiet years ago and trades today is alive.
+  check-in   a past token looked at on one day when it was not dead, described by what
+             could be seen that day (size, volume, fall from peak; age for launches).
+  dies in N  a run of DEAD_RUN_DAYS+ dead days begins within N days (or is already under
+             way that day). Coins that come back later still count: the holder was stuck.
+  halves in N  some daily close within N days is <= half the check-in price, or it dies.
+
+Live odds = how often past check-ins in the same cell died or halved.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 
 DEAD_VOLUME_USD = 1000.0
 RUG_DRAWDOWN = 0.99
 DEAD_RUN_DAYS = 7
-EARLY_DAYS = 3          # launch traits use the launch day + the next 2 UTC days
 
-VOL_EDGES = [(1e3, "<$1k"), (1e4, "$1k-10k"), (1e5, "$10k-100k"), (1e6, "$100k-1M"), (float("inf"), ">$1M")]
 
 
 def parse_ts(s: str | None) -> datetime | None:
@@ -55,13 +59,15 @@ def daily_series(ohlcv_list: list, born: datetime, today: date | None = None) ->
 
 
 def dead_days(s: Daily, alive_until: int = -1, dead_volume: float = DEAD_VOLUME_USD,
-              drawdown: float = RUG_DRAWDOWN) -> list[bool]:
+              drawdown: float = RUG_DRAWDOWN, gaps_unknown: bool = False) -> list[bool]:
     """Per-day dead flag. Days < `alive_until` are forced alive (e.g. pump.fun
-    bonding-curve phase before graduation, whose volume is in another pool)."""
+    bonding-curve phase before graduation, whose volume is in another pool).
+    `gaps_unknown`: a day without a price before the last priced day is missing data, not dead."""
     peak = 0.0
     out = []
+    last_priced = max((i for i, c in enumerate(s.close) if c is not None), default=-1)
     for i, (v, c) in enumerate(zip(s.vol, s.close)):
-        if i < alive_until:
+        if i < alive_until or (gaps_unknown and c is None and i < last_priced):
             out.append(False)
             continue
         if v >= dead_volume and c:
@@ -71,28 +77,40 @@ def dead_days(s: Daily, alive_until: int = -1, dead_volume: float = DEAD_VOLUME_
     return out
 
 
-def lifetime(dead: list[bool], run_days: int = DEAD_RUN_DAYS, complete_days: int | None = None
-             ) -> tuple[int, bool]:
-    """(duration_days, died). `complete_days` = number of fully observed days
-    (today's partial candle can prove life but not death)."""
-    n = len(dead) if complete_days is None else complete_days
-    if not any(not d for d in dead):
-        # never had a live day: dead at launch if we've watched long enough
-        return (0, True) if n >= run_days else (0, False)
-    run = 0
-    last_alive = 0
-    for i, d in enumerate(dead[:n]):
-        if d:
-            run += 1
-            if run >= run_days:
-                return i - run_days + 1, True
-        else:
-            run = 0
-            last_alive = i
-    for i in range(n, len(dead)):
-        if not dead[i]:
-            last_alive = i
-    return last_alive, False
+def dead_now(dead: list[bool], complete_days: int, run_days: int = DEAD_RUN_DAYS) -> bool:
+    """True when the last `run_days` complete days are all dead. Today's partial day
+    (index >= complete_days) can prove life but not death."""
+    n = min(complete_days, len(dead))
+    return n >= run_days and all(dead[n - run_days:n]) and all(dead[n:])
+
+
+def run_starts(dead: list[bool], complete_days: int, run_days: int = DEAD_RUN_DAYS) -> list[bool]:
+    """starts[i]: days i .. i+run_days-1 are all complete and dead."""
+    n, streak = min(complete_days, len(dead)), 0
+    out = [False] * n
+    for i in range(n - 1, -1, -1):
+        streak = streak + 1 if dead[i] else 0
+        out[i] = streak >= run_days
+    return out
+
+
+def outcome(close: list[float | None], starts: list[bool], day: int, horizon: int,
+            price: float) -> tuple[bool, bool] | None:
+    """(died, halved_or_died) within `horizon` days of a check-in on `day`, or None when the
+    data does not reach far enough to know. Unfinished windows are dropped whatever happened
+    in them so far: keeping only the ones that already died would overstate death."""
+    if day + horizon + DEAD_RUN_DAYS > len(starts):
+        return None
+    died = any(starts[max(0, day - DEAD_RUN_DAYS + 2):day + horizon + 1])
+    low = min((c for c in close[day + 1:day + horizon + 1] if c), default=price)
+    return died, died or low <= 0.5 * price
+
+
+def is_pegged(closes: list[float | None], min_days: int = 14) -> bool:
+    """Price moved less than 10% over the last 90 days: a stablecoin, a fund share, or a
+    pool nobody trades. Survival odds learned from free-floating tokens don't apply."""
+    xs = [c for c in closes[-90:] if c]
+    return len(xs) >= min_days and max(xs) / min(xs) < 1.10
 
 
 def collapse(s: Daily, complete_days: int) -> tuple[float, float] | None:
@@ -107,122 +125,95 @@ def collapse(s: Daily, complete_days: int) -> tuple[float, float] | None:
     return (drawdown, median_vol) if drawdown >= RUG_DRAWDOWN and median_vol >= DEAD_VOLUME_USD else None
 
 
-def revived_after_death(dead: list[bool], death_day: int, run_days: int = DEAD_RUN_DAYS) -> bool:
-    """True if the token had another run of >= 3 live days after its death."""
-    live = 0
-    for d in dead[death_day + run_days:]:
-        live = 0 if d else live + 1
-        if live >= 3:
-            return True
-    return False
+# ---------------- cells ----------------
+# A cell is a group of check-ins that looked alike. Keys go from most to least specific;
+# the live lookup takes the first one with enough past tokens.
+
+HORIZONS = (7, 30, 90, 180, 365)
+LAUNCH_AGES = (1, 2, 3, 5, 7, 10, 14, 21, 30, 45, 60, 75, 90, 120, 150, 200)
 
 
-# ---------------- launch traits ----------------
-
-def vol_bucket(v: float) -> str:
-    for edge, label in VOL_EDGES:
-        if v < edge:
-            return label
-    return VOL_EDGES[-1][1]
+def _bucket(x: float, edges: list[tuple[float, str]]) -> str:
+    return next(label for edge, label in edges if x < edge)
 
 
-def price_bucket(s: Daily, days: int = EARLY_DAYS) -> str:
-    closes = [c for c, v in zip(s.close[:days], s.vol[:days]) if c and v > 0]
-    if len(closes) < 2:
-        return "one-day"
-    r = closes[-1] / closes[0]
-    if r >= 2:
-        return "pumped 2x+"
-    if r <= 0.5:
-        return "halved"
-    return "flat"
+INF = float("inf")
+VOL_BUCKETS = [(1e3, "<$1k"), (1e4, "$1k-10k"), (1e5, "$10k-100k"), (1e6, "$100k-1M"), (INF, "$1M+")]
+LAUNCH_VOL_BUCKETS = VOL_BUCKETS[:3] + [(INF, "$100k+")]
+CAP_BUCKETS = [(1e6, "<$1M"), (1e7, "$1M-10M"), (1e8, "$10M-100M"), (1e9, "$100M-1B"), (INF, "$1B+")]
+FALL_BUCKETS = [(0.95, "<95%"), (0.98, "95-98%"), (INF, "98%+")]
+AGE_BANDS = [(3, "1-2 days"), (7, "3-6 days"), (14, "7-13 days"), (30, "14-29 days"),
+             (60, "30-59 days"), (INF, "60+ days")]
 
 
-def venue(dex: str | None, has_launchpad: bool = False, graduated_early: bool = False) -> str:
-    """Launch venue known by day 3: launchpad (bonding-curve) launches split by
-    whether they graduated within 3 days, else the DEX of the first pool."""
-    if has_launchpad:
-        return "launchpad, graduated in 3d" if graduated_early else "launchpad, not graduated in 3d"
-    d = (dex or "").lower()
-    if d.startswith("pump"):
-        return "PumpSwap pool"
-    if d.startswith("raydium"):
-        return "Raydium pool"
-    if d.startswith("meteora"):
-        return "Meteora pool"
-    return "other DEX pool"
+def listed_keys(mcap: float | None, volume: float, fall: float) -> list[str]:
+    """mcap in USD (None/0 = unknown), median daily volume of the last 7 days, fall from peak 0-1."""
+    m = _bucket(mcap, CAP_BUCKETS) if mcap and mcap > 0 else "unknown"
+    v, f = _bucket(volume, VOL_BUCKETS), _bucket(fall, FALL_BUCKETS)
+    by_cap, by_fall = f"cap={m}|vol={v}", f"vol={v}|fall={f}"
+    # this close to the 99% rule, how far it has fallen says more than how big it still is
+    middle = [by_fall, by_cap] if f == "98%+" else [by_cap, by_fall]
+    return [f"cap={m}|vol={v}|fall={f}", *middle, f"vol={v}"]
 
 
-def early_features(s: Daily, dex: str | None, launchpad: dict | None, born: datetime,
-                   series_is_post_migration: bool = False) -> dict:
-    """`series_is_post_migration`: `s` is the graduated token's destination pool, so the
-    bonding-curve days are missing from it. If graduation came after day 3 the
-    first-3-day volume/price are unknown (None) and the token skips those buckets."""
-    lp = launchpad or {}
-    graduated_at = parse_ts(lp.get("completed_at")) if lp.get("completed") else None
-    grad_early = bool(graduated_at and graduated_at - born <= timedelta(days=EARLY_DAYS))
-    unknown = series_is_post_migration and graduated_at is not None and not grad_early
-    v3 = None if unknown else sum(s.vol[:EARLY_DAYS])
-    return {
-        "vol3": v3,
-        "vol_bucket": None if unknown else vol_bucket(v3),
-        "price_bucket": None if unknown else price_bucket(s),
-        "venue": venue(dex, bool(launchpad), grad_early),
-        "graduated_early": grad_early,
-    }
+def launch_keys(age_days: int, volume: float) -> list[str]:
+    """Age in days and the best day of volume among the last 3."""
+    a, v = _bucket(age_days, AGE_BANDS), _bucket(volume, LAUNCH_VOL_BUCKETS)
+    return [f"age={a}|vol={v}"]
 
 
-# ---------------- listed-coin landmarks ----------------
+def cell_label(key: str, launch: bool) -> str:
+    """Plain words for a cell key."""
+    d = dict(x.split("=", 1) for x in key.split("|"))
+    v = d["vol"].replace("<$1k", "under $1k").replace("+", " or more")
+    if launch:
+        return f"Solana launches aged {d['age']} with {v} of daily volume"
+    out = "CoinGecko-listed coins"
+    if d.get("cap") and d["cap"] != "unknown":
+        out += f" worth {d['cap'].replace('<', 'under ').replace('+', ' or more')}"
+    out += f" trading {v} a day"
+    if d.get("fall"):
+        out += {"<95%": ", less than 95% below their peak", "95-98%": ", 95-98% below their peak",
+                "98%+": ", 98%+ below their peak"}[d["fall"]]
+    return out
 
-LANDMARKS = (90, 365, 730)
+
+MIN_TOKENS = 30        # different past tokens a cell needs before we quote odds from it
 
 
-def mcap_at(chart: dict | None, age_days: int) -> float | None:
-    """CoinGecko market cap on the day the coin was `age_days` old (from its first
-    market_chart point); None if unknown (0 = no circulating supply data)."""
-    caps = (chart or {}).get("market_caps") or []
-    prices = (chart or {}).get("prices") or []
-    if not caps or not prices:
+def pick_cell(cells: dict[str, dict], keys: list[str]) -> str | None:
+    """First key whose 30-day figures rest on enough different tokens."""
+    return next((k for k in keys if k in cells and cells[k]["tokens"].get("30", 0) >= MIN_TOKENS), None)
+
+
+def cell_odds(cell: dict, what: str) -> dict[int, float]:
+    """{7: p, 30: p, ...} for what = "died" or "halved", only horizons with enough tokens.
+    One extra event and one extra non-event are added to every count, so a cell that has
+    never seen a death still says "rare", not "impossible"."""
+    out, floor = {}, 0.0
+    for h in HORIZONS:
+        if cell["tokens"].get(str(h), 0) >= MIN_TOKENS:
+            floor = max(floor, (cell[what][str(h)] + 1) / (cell["n"][str(h)] + 2))
+            out[h] = round(floor, 4)         # never lower than at a shorter horizon
+    return out
+
+
+def at_horizon(odds: dict[int, float], days: int) -> tuple[float, bool] | None:
+    """(probability within `days`, extrapolated?) assuming a steady rate between the measured
+    horizons and, past the last one, the rate of its final stretch."""
+    pts = [(0, 0.0)] + [(h, -math.log(max(1e-9, 1 - p))) for h, p in sorted(odds.items())]
+    if len(pts) < 2:
         return None
-    target = prices[0][0] + age_days * 86400000
-    best = min(caps, key=lambda r: abs(r[0] - target))
-    if abs(best[0] - target) > 3 * 86400000 or not best[1]:
-        return None
-    return float(best[1])
+    i = next((j for j in range(1, len(pts)) if days <= pts[j][0]), len(pts) - 1)
+    (x0, y0), (x1, y1) = pts[i - 1], pts[i]
+    return round(1 - math.exp(-(y0 + (y1 - y0) * (days - x0) / (x1 - x0))), 4), days > pts[-1][0]
 
 
-HZ_HORIZONS = (7, 14, 30, 60, 90, 180, 365)
-
-
-def mcap_bucket(m: float | None) -> str | None:
-    if not m:
-        return None
-    return "<$1M" if m < 1e6 else "$1M-10M" if m < 1e7 else "$10M-100M" if m < 1e8 else "$100M+"
-
-
-def age_band(age_days: float) -> str:
-    return "<1y" if age_days < 365 else "1-2y" if age_days < 730 else "2y+"
-
-
-def hazard_keys(age_days: float, mcap: float | None) -> list[str]:
-    """Pooled coin-month hazard cells for a listed coin, most specific first."""
-    b, a = mcap_bucket(mcap), age_band(age_days)
-    keys = [f"hz:mcap={b}|age={a}", f"hz:mcap={b}"] if b else []
-    return keys + [f"hz:age={a}"]
-
-
-def mcap_keys(age_days: float, chart: dict | None) -> list[str]:
-    """Landmark cohort keys for a listed coin alive at `age_days`, most specific first:
-    the latest landmark it has passed, bucketed by its market cap on that day."""
-    keys = []
-    for L in sorted((x for x in LANDMARKS if x <= age_days), reverse=True):
-        m = mcap_at(chart, L)
-        if m is None:
-            continue
-        if m >= 1e8:
-            keys.append(f"mcap@{L}d>=100M")
-        keys.append(f"mcap@{L}d>=10M" if m >= 1e7 else f"mcap@{L}d<10M")
-    return keys
+def is_honeypot(info_attrs: dict | None) -> bool | None:
+    """True / False, or None when GeckoTerminal could not check ("unknown"). The API sends a
+    JSON boolean; older responses used "yes"/"no"."""
+    v = str((info_attrs or {}).get("is_honeypot")).lower()
+    return {"true": True, "yes": True, "false": False, "no": False}.get(v)
 
 
 def snapshot_flags(info_attrs: dict | None) -> dict:
@@ -240,8 +231,7 @@ def snapshot_flags(info_attrs: dict | None) -> dict:
         "mint_live": a.get("mint_authority") == "yes",
         "freeze_live": a.get("freeze_authority") == "yes",
         "top10_pct": top10,
-        "top10_bucket": None if top10 is None else ("top-10 hold >50%" if top10 > 50 else "top-10 hold <=50%"),
         "has_socials": bool(socials),
-        "honeypot": a.get("is_honeypot") == "yes",
+        "honeypot": is_honeypot(a),
         "gt_score": a.get("gt_score"),
     }
