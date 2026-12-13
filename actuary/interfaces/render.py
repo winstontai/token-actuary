@@ -214,10 +214,6 @@ def dollars(x: float) -> str:
     return f"${x:,.0f}" if x == int(x) else usd(x)
 
 
-def death(p: float) -> str:
-    return ">99%" if p >= 0.995 else pct(p)
-
-
 def shorten(bullet: str, limit: int = 110) -> str:
     """One-line bullet: plain text cut at `limit`, with its first link kept as "source"."""
     href = re.search(r'<a href="([^"]+)">', bullet)
@@ -261,17 +257,37 @@ def render_odds(o: SurvivalOdds) -> str:
     return with_details(short, _odds_details(o) + [sources_block(o.sources)])
 
 
+def risk_level(p: float, days: int) -> str:
+    """Same colours as risk_dot. A short window is judged by its 30-day pace, a long one by its own total."""
+    p = max(p, 1 - (1 - min(p, 1.0)) ** (30 / days))
+    return "🟢 Low risk" if p <= 0.1 else "🟡 Medium risk" if p <= 0.4 else "🔴 High risk"
+
+
+def out_of(p: float) -> str:
+    """A chance in plain words: 0.0056 -> "about 6 in 1,000"."""
+    if p < 0.0005:
+        return "less than 1 in 1,000"
+    if p >= 0.995:
+        return "more than 99 in 100"
+    return f"about {p * 1000:.0f} in 1,000" if p < 0.02 else f"about {p * 100:.0f} in 100"
+
+
 def render_quote(q: InsuranceQuote) -> str:
     if not q.available:   # never show the placeholder $0 premium / 0% as if they were odds
         return "\n".join([badge(q) + f"🛡 {token_head(q.token)}", f"<b>No quote.</b> {esc(q.refusal)}"])
-    return with_details([
-        badge(q) + f"🛡 {token_head(q.token)}",
-        f"<b>Not insurable</b> for {q.days} days: the premium would be the full {dollars(q.coverage_usd)}"
-        if q.premium_usd >= q.coverage_usd else
-        f"Insure {dollars(q.coverage_usd)} for {q.days} days: <b>{usd(q.premium_usd)}</b>",
-        f"{esc(death(q.death_prob))} chance it dies in that time",
-        "<i>Estimate only, not real insurance.</i>",
-    ], [esc(q.explanation)])
+    short = [badge(q) + f"🛡 {token_head(q.token)}"]
+    if q.explanation.startswith("Uninsurable"):        # dead now: death_prob is a rule, not a count of tokens
+        short.append("🔴 <b>Not insurable:</b> already dead by our rule")
+    else:
+        short.append(f"{risk_level(q.death_prob, q.days)}: {out_of(q.death_prob)} chance it dies within "
+                     f"{q.days} day{'' if q.days == 1 else 's'}")
+        short.append(f"<b>Not insurable:</b> the fair price would be the full {dollars(q.coverage_usd)}"
+                     if q.premium_usd >= q.coverage_usd else
+                     f"Fair price to insure {dollars(q.coverage_usd)}: <b>{usd(q.premium_usd)}</b>")
+    short += ["\"Died\" = down 99% from its peak, or almost no trading for a week."
+              + ("" if q.premium_usd >= q.coverage_usd else " It can still drop a lot without dying."),
+              "<i>Estimate only, you can't buy this.</i>"]
+    return with_details(short, [esc(q.explanation)])
 
 
 _FLAG_ORDER = ["honeypot", "mint authority", "freeze authority", "brand new", "thin liquidity", "crash", "dev bag",

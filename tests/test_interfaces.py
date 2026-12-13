@@ -612,4 +612,19 @@ def test_odds_never_print_certainty():
 def test_quote_that_costs_the_full_cover_says_not_insurable():
     q = _quote(_token(), 1000)
     q.premium_usd, q.death_prob = 1000.0, 1.0
-    assert "Not insurable" in render.render_quote(q) and ">99% chance" in render.unescape(render.render_quote(q))
+    html = render.render_quote(q)
+    assert "Not insurable" in html and "High risk: more than 99 in 100" in html and "Fair price" not in html
+    q.explanation = "Uninsurable: WIF already meets our death rule"
+    html = render.render_quote(q)
+    assert "already dead by our rule" in html and "chance it dies" not in html
+
+
+def test_quote_reads_as_plain_risk():
+    q = _quote(_token(), 500)
+    q.death_prob, q.premium_usd = 0.0056, 3.5
+    head = _headline(render.render_quote(q))
+    assert "🟢 Low risk: about 6 in 1,000 chance it dies within 30 days" in head
+    assert "Fair price to insure $500: $3.50" in head
+    assert render.out_of(0.0001) == "less than 1 in 1,000" and render.out_of(0.43) == "about 43 in 100"
+    assert "Low" not in render.risk_level(0.05, 1)       # 5% a day is not low risk
+    assert "High" in render.risk_level(0.5, 365)         # nor is losing half of them in a year
