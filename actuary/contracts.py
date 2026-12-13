@@ -10,6 +10,8 @@ from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from typing import Literal
 
+from .text import one_line, token_text
+
 
 def now_utc() -> datetime:
     return datetime.now(timezone.utc)
@@ -29,6 +31,9 @@ class Fact:
     value: str          # "62.4%"
     source: Source
 
+    def __post_init__(self) -> None:      # pool names, websites and peers are written by strangers
+        self.label, self.value = one_line(self.label, 200), one_line(self.value, 1000)
+
 
 @dataclass
 class TokenRef:
@@ -37,6 +42,9 @@ class TokenRef:
     symbol: str | None = None
     name: str | None = None
     coingecko_id: str | None = None   # set when the token is listed on CoinGecko
+
+    def __post_init__(self) -> None:      # whoever made the token chose these words
+        self.symbol, self.name = token_text(self.symbol, 20), token_text(self.name, 40)
 
 
 @dataclass
@@ -103,6 +111,7 @@ class DDMemo:
     quote: InsuranceQuote | None
     generated_at: datetime = field(default_factory=now_utc)
     is_stub: bool = False
+    incomplete: bool = False          # some data could not be loaded: "no red flags" is not an all-clear
 
 
 @dataclass

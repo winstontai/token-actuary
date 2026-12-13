@@ -137,7 +137,12 @@ class WalletReport:
 def wallet_report(wallet: str, network: str = "solana") -> WalletReport:
     w = clean_wallet(wallet)
     n = _clean_network(network) or "solana"
-    everything = watcher.get_holdings(w, n)
+    if n != "solana":
+        raise ToolInputError("only Solana wallets can be checked for now.")
+    try:
+        everything = watcher.get_holdings(w, n)
+    except watcher.WalletTooBig as exc:
+        raise ToolInputError(str(exc)) from exc
     kept = [h for h in everything if not watcher.is_dust(h)]
     return WalletReport(w, n, kept, watcher.check_wallet(w, n, everything), hidden=len(everything) - len(kept))
 

@@ -4,17 +4,21 @@ Commands: /start /help /dd /odds /insure /price /watch /unwatch /watching, plus
 free-text questions answered by Claude with the same tools as the MCP server.
 A JobQueue job scans watched wallets for exit warnings and big moves.
 
-All part APIs are synchronous and do network I/O, so every call goes through
-`asyncio.to_thread` to keep the event loop responsive.
+All part APIs are synchronous and do network I/O, so every call goes through `_work`, which runs
+it in a thread: many people are answered at the same time. Anyone can find this bot, so each person
+has an allowance (`Limits`), the number of lookups running at once is capped, and a slow one gives up.
 """
 from __future__ import annotations
 
 import asyncio
 import functools
 import logging
+import math
 import os
+import threading
 import time
-from typing import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Awaitable, Callable
 
 from telegram import BotCommand, LinkPreviewOptions, Update
 from telegram.constants import ChatAction, ParseMode
@@ -22,8 +26,9 @@ from telegram.error import BadRequest, Forbidden, InvalidToken
 from telegram.ext import (Application, ApplicationBuilder, CommandHandler, ContextTypes,
                           MessageHandler, filters)
 
-from .. import cg, moves, watcher
+from .. import cg, llm, moves, watcher
 from ..contracts import TokenRef
+from ..limits import Allowance
 from . import render, tools
 from .agent import Agent
 from .store import SubscriptionStore
@@ -35,6 +40,8 @@ SCAN_SECONDS = int(os.environ.get("ACTUARY_SCAN_SECONDS", "600"))
 MOVE_THRESHOLD_PCT = float(os.environ.get("ACTUARY_MOVE_THRESHOLD_PCT", "30"))
 BLIND_AFTER_S = 1800       # tell people when their wallet could not be read for this long
 HISTORY_TURNS = 3
+MAX_JOBS = 24              # lookups running at once, for everybody together
+ANSWER_TIMEOUT_S = 75
 
 HELP = (
     "<b>Token Actuary</b>\nWhat happened to past tokens that looked like yours.\n\n"
@@ -76,15 +83,77 @@ async def _typing(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         pass
 
 
+class Busy(RuntimeError):
+    pass
+
+
+class Limits:
+    """What one person may use. `message` counts everything, `lookup` what costs CoinGecko requests,
+    `question` what costs Claude money as well."""
+
+    def __init__(self) -> None:
+        self.message = Allowance(per_minute=20, per_day=600)
+        self.lookup = Allowance(per_minute=6, per_day=int(os.environ.get("ACTUARY_LOOKUPS_PER_DAY", "60")))
+        self.question = Allowance(per_minute=4, per_day=int(os.environ.get("ACTUARY_QUESTIONS_PER_DAY", "15")))
+        self.slow_down = Allowance(per_minute=1, per_day=100)      # a flood must not get a flood back
+        self.running = 0
+        self.lock = threading.Lock()
+
+
+def _limits(context) -> Limits:
+    return context.bot_data.setdefault("limits", Limits())
+
+
+async def _allowed(update: Update, context, allowance: Allowance, what: str) -> bool:
+    who = getattr(getattr(update, "effective_user", None), "id", None) or update.effective_chat.id
+    wait = allowance.wait(who)
+    if not wait:
+        return True
+    if not _limits(context).slow_down.wait(who):
+        when = f"{int(wait) + 1} seconds" if wait < 120 else f"{int(wait // 60) + 1} minutes" if wait < 7200 \
+            else f"{int(wait // 3600) + 1} hours"
+        await send_html(update, f"✋ That's a lot of {what}. Please try again in {when}.")
+    return False
+
+
+async def _work(context, fn: Callable[..., Any], *args) -> Any:
+    """Run a blocking lookup in a thread, unless too many are running already."""
+    lim = _limits(context)
+    with lim.lock:
+        if lim.running >= MAX_JOBS:
+            raise Busy
+        lim.running += 1
+
+    def job():
+        try:
+            return fn(*args)
+        finally:                                      # counted until it really ends, also after a timeout
+            with lim.lock:
+                lim.running -= 1
+    return await asyncio.wait_for(asyncio.to_thread(job), ANSWER_TIMEOUT_S)
+
+
 Handler = Callable[[Update, ContextTypes.DEFAULT_TYPE], Awaitable[None]]
 
 
 def guarded(fn: Handler) -> Handler:
-    """Turn input errors into a usage reply and crashes into a short apology."""
+    """Apply the per-person limit, turn input errors into a usage reply and crashes into a short apology."""
     @functools.wraps(fn)
     async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if update.effective_message is None or update.effective_chat is None:
+            return
+        if not await _allowed(update, context, _limits(context).message, "messages"):
+            return
         try:
             await fn(update, context)
+        except (Busy, asyncio.TimeoutError):
+            await send_html(update, "⏳ A lot of people are asking right now. Please try again in a minute.")
+        except llm.BudgetError:
+            await send_html(update, "💤 I've used up today's budget for free questions. /dd and /odds still work.")
+        except cg.QuotaExceeded:
+            log.warning("handler %s: daily CoinGecko allowance used up", fn.__name__)
+            await send_html(update, "💤 I've used up today's CoinGecko data. Questions work again after midnight UTC. "
+                                    "Wallet alerts keep running.")
         except tools.ToolInputError as exc:
             await send_html(update, f"⚠️ {render.esc(exc)}")
         except (cg.DataUnavailable, cg.CoinGeckoError) as exc:
@@ -107,6 +176,14 @@ def _store(context) -> SubscriptionStore:
 
 # --------------------------------------------------------------------------- commands
 
+async def _lookup(update: Update, context, fn: Callable[..., Any], *args) -> Any | None:
+    """One lookup from this person's allowance; None when it is used up (they have been told)."""
+    if not await _allowed(update, context, _limits(context).lookup, "lookups"):
+        return None
+    await _typing(update, context)
+    return await _work(context, fn, *args)
+
+
 @guarded
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await send_html(update, HELP)
@@ -117,9 +194,8 @@ async def cmd_dd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     args = _args(context)
     if not args:
         return await send_html(update, "Usage: /dd <code>&lt;token&gt; [network]</code>, e.g. /dd WIF")
-    await _typing(update, context)
-    memo = await asyncio.to_thread(tools.memo_for, args[0], args[1] if len(args) > 1 else None)
-    await send_html(update, render.render_memo(memo))
+    if memo := await _lookup(update, context, tools.memo_for, args[0], args[1] if len(args) > 1 else None):
+        await send_html(update, render.render_memo(memo))
 
 
 @guarded
@@ -127,16 +203,18 @@ async def cmd_odds(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     args = _args(context)
     if not args:
         return await send_html(update, "Usage: /odds <code>&lt;token&gt; [network]</code>, e.g. /odds BONK")
-    await _typing(update, context)
-    odds = await asyncio.to_thread(tools.odds_for, args[0], args[1] if len(args) > 1 else None)
-    await send_html(update, render.render_odds(odds))
+    if odds := await _lookup(update, context, tools.odds_for, args[0], args[1] if len(args) > 1 else None):
+        await send_html(update, render.render_odds(odds))
 
 
 def _number(text: str, what: str) -> float:
     try:
-        return float(text.replace(",", "").lstrip("$"))
+        value = float(text.replace(",", "").lstrip("$"))
+        if math.isfinite(value):
+            return value
     except ValueError:
-        raise tools.ToolInputError(f"{what} must be a number, got {text!r}") from None
+        pass
+    raise tools.ToolInputError(f"{what} must be a number, got {text[:40]!r}")
 
 
 @guarded
@@ -146,9 +224,8 @@ async def cmd_insure(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return await send_html(update, "Usage: /insure <code>&lt;token&gt; &lt;usd&gt; [days]</code>, e.g. /insure WIF 500 30")
     coverage = _number(args[1], "usd")
     days = int(_number(args[2], "days")) if len(args) > 2 else 30
-    await _typing(update, context)
-    quote = await asyncio.to_thread(tools.quote_for, args[0], coverage, days)
-    await send_html(update, render.render_quote(quote))
+    if quote := await _lookup(update, context, tools.quote_for, args[0], coverage, days):
+        await send_html(update, render.render_quote(quote))
 
 
 @guarded
@@ -157,9 +234,8 @@ async def cmd_price(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if len(args) < 2:
         return await send_html(update, "Usage: /price <code>&lt;token&gt; &lt;quoted_usd_per_token&gt; [network]</code>")
     quoted = _number(args[1], "quoted price")
-    await _typing(update, context)
-    verdict = await asyncio.to_thread(tools.price_verdict, args[0], quoted, args[2] if len(args) > 2 else None)
-    await send_html(update, render.render_price(verdict))
+    if verdict := await _lookup(update, context, tools.price_verdict, args[0], quoted, args[2] if len(args) > 2 else None):
+        await send_html(update, render.render_price(verdict))
 
 
 @guarded
@@ -178,9 +254,16 @@ async def cmd_watch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return await send_html(update, f"⚠️ {render.esc(exc)}")
     head = (f"👀 {'Watching' if added else 'Already watching'}. I look every {max(1, SCAN_SECONDS // 60)} min and "
             "message you when something crashes, loses its liquidity or gets riskier.\n\n")
-    await _typing(update, context)
-    report = await asyncio.to_thread(tools.wallet_report, wallet, network)
-    await send_html(update, head + render.render_wallet(report))
+    try:
+        report = await _lookup(update, context, tools.wallet_report, wallet, network)
+    except tools.ToolInputError:                      # a wallet that can't be checked can't be watched either
+        if added:
+            _store(context).remove(update.effective_chat.id, wallet)
+        raise
+    except (Busy, asyncio.TimeoutError, cg.DataUnavailable, cg.CoinGeckoError) as exc:
+        log.warning("first report for a watched wallet failed: %s", type(exc).__name__)
+        report = None                                 # it is being watched all the same
+    await send_html(update, head + (render.render_wallet(report) if report else "I couldn't make the first report just now. Send the same /watch again in a few minutes to see it."))
 
 
 @guarded
@@ -212,10 +295,12 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if agent is None:
         return await send_html(update, "Free-text questions need ANTHROPIC_API_KEY on the server. "
                                        "Meanwhile try /dd, /odds or /insure.")
+    if not await _allowed(update, context, _limits(context).question, "questions"):
+        return
     await _typing(update, context)
     history: list[dict] = context.chat_data.setdefault("history", [])
-    reply = await asyncio.to_thread(agent.answer, question[:2000], list(history))
-    history += [{"role": "user", "content": question[:2000]}, {"role": "assistant", "content": reply.text}]
+    reply = await _work(context, agent.answer, question[:1000], list(history))
+    history += [{"role": "user", "content": question[:1000]}, {"role": "assistant", "content": reply.text}]
     del history[:-2 * HISTORY_TURNS]
     html = (render.STUB_BADGE + "\n" if reply.is_stub else "") + render.md_to_html(reply.text)
     if reply.unverified:
@@ -235,6 +320,7 @@ def scan_once(subs: dict[int, list[dict]], memory: dict) -> tuple[list[tuple[int
     read). Each wallet and token is looked up once, however many chats watch it. Updates `memory`."""
     wallets = sorted({(w["wallet"], w["network"]) for ws in subs.values() for w in ws})
     scans, failed, tokens = {}, [], {}
+    watcher.prefetch(wallets)
     for wn in wallets:
         try:
             scans[wn] = watcher.scan_wallet(*wn, memory)
@@ -287,11 +373,16 @@ def blind_notices(subs: dict[int, list[dict]], failed: list[tuple[str, str]], me
     return out
 
 
+def _scan_in_background(subs: dict[int, list[dict]], memory: dict):
+    with cg.background():                             # alerts may use the allowance questions can't
+        return scan_once(subs, memory)
+
+
 async def scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     store: SubscriptionStore = context.bot_data["store"]
     if subs := store.all():
         memory = await asyncio.to_thread(watcher.load_memory)
-        messages, failed = await asyncio.to_thread(scan_once, subs, memory)
+        messages, failed = await asyncio.to_thread(_scan_in_background, subs, memory)
         store.queue(messages + blind_notices(subs, failed, memory, time.time()))   # written down first...
         await asyncio.to_thread(watcher.save_memory, memory)                       # ...then marked as said
     await deliver(context.bot, store)
@@ -320,6 +411,7 @@ async def deliver(bot, store: SubscriptionStore) -> None:
 # --------------------------------------------------------------------------- app
 
 async def _post_init(app: Application) -> None:
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(MAX_JOBS + 8, thread_name_prefix="lookup"))
     try:
         await app.bot.set_my_commands(COMMANDS)
     except Exception:
@@ -337,7 +429,7 @@ def register(app: Application, store: SubscriptionStore, agent: Agent | None) ->
                      ("insure", cmd_insure), ("price", cmd_price), ("watch", cmd_watch),
                      ("unwatch", cmd_unwatch), ("watching", cmd_watching)]:
         app.add_handler(CommandHandler(name, fn))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, on_text))
     app.add_error_handler(_on_error)
     if app.job_queue is not None:
         app.job_queue.run_repeating(scan_job, interval=SCAN_SECONDS, first=30, name="wallet-scan")
@@ -348,7 +440,8 @@ def register(app: Application, store: SubscriptionStore, agent: Agent | None) ->
 
 def build_application(token: str, store: SubscriptionStore | None = None,
                       agent: Agent | None = None) -> Application:
-    app = ApplicationBuilder().token(token).post_init(_post_init).build()
+    app = (ApplicationBuilder().token(token).post_init(_post_init)
+           .concurrent_updates(64).connection_pool_size(64).build())     # don't make people wait for each other
     if agent is None and os.environ.get("ANTHROPIC_API_KEY", "").strip():
         agent = Agent()
     register(app, store or SubscriptionStore(), agent)
@@ -362,7 +455,7 @@ def main(token: str) -> None:
     log.info("Token Actuary bot starting (free text: %s, scan every %ss)",
              "on" if app.bot_data.get("agent") else "off (no ANTHROPIC_API_KEY)", SCAN_SECONDS)
     try:
-        app.run_polling(allowed_updates=Update.ALL_TYPES)
+        app.run_polling(allowed_updates=[Update.MESSAGE])
     except InvalidToken:
         # PTB's own message repeats the token: print our own instead.
         raise SystemExit("Telegram rejected TELEGRAM_BOT_TOKEN. Check the value from @BotFather in .env.") from None

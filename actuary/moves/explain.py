@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 
 from .. import cg, survival
 from ..contracts import Fact, MoveEvent, Source, TokenRef, chance
+from ..text import token_text
 from ._common import (category_page, cget, fmt_age, fmt_pct, fmt_pct_prob, fmt_price, fmt_usd, gt_category_page,
                       hours_since, num, parse_ts, short_addr, tx_page)
 
@@ -75,7 +76,7 @@ class Context:
     @property
     def top_source(self) -> Source:
         a = self.top_attrs
-        return Source(f"{a.get('name', 'pool')} pool", cg.pool_page(self.token.network, a["address"]))
+        return Source(f"{token_text(a.get('name'), 40) or 'top'} pool", cg.pool_page(self.token.network, a["address"]))
 
     def dex_of(self, pool: dict) -> str:
         did = _rel_id(pool, "dex")
@@ -143,9 +144,9 @@ def new_pool_facts(ctx: Context) -> list[Fact]:
     for h, p in fresh[:2]:
         a = p["attributes"]
         facts.append(Fact("New pool",
-                          f"{a.get('name')} on {ctx.dex_of(p)}, opened {fmt_age(h)} ago, "
+                          f"{token_text(a.get('name'), 40)} on {ctx.dex_of(p)}, opened {fmt_age(h)} ago, "
                           f"liquidity {fmt_usd(num(a.get('reserve_in_usd')))}",
-                          Source(f"{a.get('name')} pool", cg.pool_page(ctx.token.network, a["address"]))))
+                          Source(f"{token_text(a.get('name'), 40)} pool", cg.pool_page(ctx.token.network, a["address"]))))
     if fresh:
         facts.append(Fact("Pools opened in last 48h", f"{len(fresh)} of {len(ctx.pools)} listed pools",
                           token_source(ctx.token)))

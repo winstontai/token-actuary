@@ -7,6 +7,7 @@ File: data/telegram_subscriptions.json (data/ is gitignored).
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 import time
@@ -14,8 +15,10 @@ from pathlib import Path
 
 from ..config import DATA_DIR
 
+log = logging.getLogger(__name__)
 DEFAULT_PATH = DATA_DIR / "telegram_subscriptions.json"
-MAX_WALLETS_PER_CHAT = 10
+MAX_WALLETS_PER_CHAT = int(os.environ.get("ACTUARY_WALLETS_PER_CHAT", "3"))
+MAX_WALLETS = int(os.environ.get("ACTUARY_MAX_WALLETS", "50"))     # all chats together: each one costs requests all day
 
 
 class SubscriptionStore:
@@ -29,8 +32,13 @@ class SubscriptionStore:
             data = json.loads(self.path.read_text(encoding="utf-8"))
             if isinstance(data, dict) and isinstance(data.get("chats"), dict):
                 return data
+        except FileNotFoundError:
+            return {"chats": {}}
         except (OSError, ValueError):
             pass
+        # Unreadable: keep the file for repair instead of overwriting everyone's wallets with nothing.
+        os.replace(self.path, self.path.with_suffix(f".broken-{int(time.time())}"))
+        log.error("%s could not be read and was set aside", self.path.name)
         return {"chats": {}}
 
     def _save(self) -> None:
@@ -39,17 +47,18 @@ class SubscriptionStore:
         tmp.write_text(json.dumps(self._data, indent=1), encoding="utf-8")
         os.replace(tmp, self.path)
 
-    def _chat(self, chat_id: int) -> dict:
-        return self._data["chats"].setdefault(str(chat_id), {"wallets": []})
-
     def add(self, chat_id: int, wallet: str, network: str = "solana") -> bool:
         """True if newly added. Raises ValueError when the chat is at its limit."""
         with self._lock:
-            chat = self._chat(chat_id)
+            chat = self._data["chats"].get(str(chat_id)) or {"wallets": []}
             if any(w["wallet"] == wallet and w["network"] == network for w in chat["wallets"]):
                 return False
             if len(chat["wallets"]) >= MAX_WALLETS_PER_CHAT:
-                raise ValueError(f"at most {MAX_WALLETS_PER_CHAT} wallets per chat")
+                raise ValueError(f"You can watch up to {MAX_WALLETS_PER_CHAT} wallets. /unwatch one first.")
+            watched = {(w["wallet"], w["network"]) for c in self._data["chats"].values() for w in c["wallets"]}
+            if (wallet, network) not in watched and len(watched) >= MAX_WALLETS:
+                raise ValueError("I'm watching as many wallets as I can right now. /odds and /dd still work.")
+            self._data["chats"][str(chat_id)] = chat
             chat["wallets"].append({"wallet": wallet, "network": network})
             self._save()
             return True

@@ -196,7 +196,7 @@ class Market:
         monkeypatch.setattr(watcher, "_pools", self._pools)
         monkeypatch.setattr(watcher, "check_holding", self._check)
 
-    def _holdings(self, wallet, network):
+    def _holdings(self, wallet, network, ttl=60):
         value = None if self.price is None else self.price * self.amount
         symbol = "RUG" if value and value >= 10 else None       # dust carries no metadata
         return [Holding(TokenRef("solana", "RUGmint", symbol=symbol), self.amount, value)] if self.amount else []

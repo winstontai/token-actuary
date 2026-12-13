@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 
 from .. import cg
 from ..contracts import Fact, Source, TokenRef
+from ..text import one_line, token_text
 from ..survival.model import is_honeypot
 from . import api
 from .fmt import age_text, day, esc, intc, minute, num, parse_ts, pct, short_addr, usd
@@ -44,7 +45,7 @@ class Snapshot:
 def _pool_label(p: dict) -> str:
     a = p.get("attributes") or {}
     dex = (((p.get("relationships") or {}).get("dex") or {}).get("data") or {}).get("id", "")
-    return f"{a.get('name', '?')}" + (f" ({dex})" if dex else "")
+    return f"{token_text(a.get('name'), 40) or '?'}" + (f" ({dex})" if dex else "")
 
 
 def _sum_tx(pools: list[dict], key: str) -> int:
@@ -261,11 +262,11 @@ def gather(token: TokenRef) -> Snapshot:
     tg = links.get("telegram_channel_identifier") or info.get("telegram_handle")
     parts = []
     if web:
-        parts.append("website " + web[0].split("//")[-1].rstrip("/"))
+        parts.append("website " + one_line(web[0].split("//")[-1].rstrip("/"), 60))
     if tw:
-        parts.append(f"X @{tw}")
+        parts.append(f"X @{one_line(tw, 30)}")
     if tg:
-        parts.append(f"Telegram {tg}")
+        parts.append(f"Telegram {one_line(tg, 40)}")
     if info.get("discord_url"):
         parts.append("Discord")
     soc_src = ("CoinGecko", cpage) if coin else ("GeckoTerminal", tpage)

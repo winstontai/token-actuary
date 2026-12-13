@@ -16,7 +16,6 @@ like a bad (or good) token. 3-4 API calls per token, cached in-process for 10 mi
 from __future__ import annotations
 
 import json
-import time
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -24,6 +23,7 @@ from statistics import median
 
 from .. import cg
 from ..contracts import InsuranceQuote, Source, SurvivalOdds, TokenRef
+from ..limits import TTLCache
 from . import model as M
 
 TABLES_DIR = Path(__file__).resolve().parent / "tables"
@@ -37,7 +37,7 @@ ESTABLISHED_RESERVE = 1e6
 MAX_TURNOVER = 50            # daily volume above this many times the liquidity is not believed
 WSOL = "So11111111111111111111111111111111111111112"
 COIN_OF = {WSOL: "solana"}   # CoinGecko links this mint to an unrelated coin
-_cache: dict[tuple[str, str], tuple[float, dict]] = {}
+_cache = TTLCache(200)
 
 
 @lru_cache(maxsize=None)
@@ -70,9 +70,8 @@ def _get(path: str, params: dict | None = None):
 
 def _fetch(token: TokenRef) -> dict:
     key = (token.network, token.address)
-    hit = _cache.get(key)
-    if hit and time.time() - hit[0] < CACHE_TTL:
-        return hit[1]
+    if hit := _cache.get(key, CACHE_TTL):
+        return hit
     net, addr = token.network, token.address
     d: dict = {"token": {}, "pools": [], "info": None, "chart": None, "ohlcv": [], "notes": []}
     native = addr == token.coingecko_id               # bitcoin, ethereum...: no contract to look up
@@ -95,7 +94,7 @@ def _fetch(token: TokenRef) -> dict:
         d["main_pool"] = d["pools"][0]["attributes"]["address"]
         o = _get(f"/onchain/networks/{net}/pools/{d['main_pool']}/ohlcv/day", {"limit": 1000})
         d["ohlcv"] = o["data"]["attributes"]["ohlcv_list"] if o else []
-    _cache[key] = (time.time(), d)
+    _cache.put(key, d)
     return d
 
 

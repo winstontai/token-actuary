@@ -2,24 +2,44 @@
 part's session. Add endpoint wrappers inside your own package using `get()`.
 
 Key limits (checked 2026-12-13): 500 requests/min and 500k/month, SHARED by every
-process using this key. Default throttle here is 4 req/s per process.
+process using this key. Default throttle here is 6 req/s per process, and 15,000 requests a
+day for all of them together (500k / 31 days, with some left over). The last fifth of the day's
+allowance is kept for background work (wallet alerts), so curious strangers can't silence them.
 """
 from __future__ import annotations
 
+import contextvars
 import os
 import threading
 import time
+from contextlib import contextmanager
 from typing import Any
 
 import requests
 
-from .config import require
+from .config import DATA_DIR, require
+from .limits import DailyMeter
 
 BASE = "https://pro-api.coingecko.com/api/v3"
 _session = requests.Session()
+_session.mount("https://", requests.adapters.HTTPAdapter(pool_maxsize=40))
 _lock = threading.Lock()
-_last_call = 0.0
-MIN_INTERVAL = 1.0 / float(os.environ.get("CG_MAX_RPS", "4"))
+_next_slot = 0.0
+MIN_INTERVAL = 1.0 / float(os.environ.get("CG_MAX_RPS", "6"))
+DAILY_LIMIT = int(os.environ.get("CG_DAILY_LIMIT", "15000"))
+QUESTIONS_SHARE = 0.8
+METER = DailyMeter(DATA_DIR / "usage" / "coingecko.json")
+_background: contextvars.ContextVar[bool] = contextvars.ContextVar("cg_background", default=False)
+
+
+@contextmanager
+def background():
+    """Requests made inside may use the part of the daily allowance kept for wallet alerts."""
+    token = _background.set(True)
+    try:
+        yield
+    finally:
+        _background.reset(token)
 
 
 class CoinGeckoError(RuntimeError):
@@ -39,16 +59,29 @@ class DataUnavailable(RuntimeError):
     """CoinGecko could not be reached, so nothing can be said right now. Never turn this into odds."""
 
 
+class QuotaExceeded(DataUnavailable):
+    """Today's request allowance is used up."""
+
+
+def _take_slot() -> None:
+    """Wait for this request's turn. The lock is not held while waiting, so many threads queue fairly."""
+    global _next_slot
+    if METER.today() >= DAILY_LIMIT * (1.0 if _background.get() else QUESTIONS_SHARE):
+        raise QuotaExceeded("today's CoinGecko allowance is used up")
+    with _lock:
+        now = time.monotonic()
+        start = max(now, _next_slot)
+        _next_slot = start + MIN_INTERVAL
+    if start > now:
+        time.sleep(start - now)
+    METER.add(1)
+
+
 def get(path: str, params: dict[str, Any] | None = None, retries: int = 4) -> Any:
     """GET a Pro API path such as "/coins/list" or "/onchain/networks/solana/new_pools"."""
-    global _last_call
     headers = {"accept": "application/json", "x-cg-pro-api-key": require("COINGECKO_API_KEY")}
     for attempt in range(retries + 1):
-        with _lock:
-            wait = MIN_INTERVAL - (time.monotonic() - _last_call)
-            if wait > 0:
-                time.sleep(wait)
-            _last_call = time.monotonic()
+        _take_slot()
         try:
             r = _session.get(BASE + path, params=params, headers=headers, timeout=30)
         except requests.RequestException as e:          # timeout or dropped connection

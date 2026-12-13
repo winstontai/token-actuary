@@ -13,6 +13,7 @@ from .. import cg, watcher
 from ..contracts import (DDMemo, ExitWarning, Holding, InsuranceQuote, MoveNote, Source,
                          SurvivalOdds, TokenRef, chance)
 from ..moves._common import fmt_price, fmt_usd, short_addr
+from ..text import defang, is_trusted_link
 from .tools import PriceVerdict, WalletReport, pct, usd
 
 TELEGRAM_LIMIT = 4096
@@ -20,18 +21,19 @@ STUB_BADGE = "🧪 <i>demo data</i>"
 
 
 def esc(text) -> str:
-    return escape(str(text), quote=False)
-
-
-def is_public_url(url: str) -> bool:
-    return isinstance(url, str) and url.startswith(("https://", "http://"))
+    """For every piece of text that is not written in this file: no HTML, and no "site.com" or "@name"
+    that Telegram would turn into a link by itself."""
+    return escape(defang(str(text)), quote=False)
 
 
 def link(label: str, url: str) -> str:
-    """Clickable link for public pages; API-only sources are shown as code (Telegram rejects other hrefs)."""
-    if is_public_url(url):
+    """Clickable only for the few sites we quote (text.LINK_HOSTS): a token's name or description can hold
+    any link its maker likes. Other web links lose the link, API-only sources are shown as code."""
+    if is_trusted_link(url):
         return f'<a href="{escape(url, quote=True)}">{esc(label)}</a>'
-    return f"{esc(label)} (<code>{esc(url)}</code>)"
+    if str(url).lower().startswith(("http:", "https:")):
+        return esc(label)
+    return f"{esc(label)} (<code>{escape(str(url), quote=False)}</code>)"     # no auto-links inside code
 
 
 def badge(*objs) -> str:
@@ -72,20 +74,30 @@ _INLINE = re.compile(
 )
 
 
+# An escaped character is hidden behind a private code point until the line has been parsed, so "\\[x](url)"
+# from a token's name stays text instead of turning into a link.
+_HIDE = 0xE000
+_HIDDEN = re.compile("[\ue000-\ue07f]")
+
+
+def _show(text: str) -> str:
+    return _HIDDEN.sub(lambda m: chr(ord(m.group(0)) - _HIDE), text)
+
+
 def _inline(line: str) -> str:
     out, pos = [], 0
     for m in _INLINE.finditer(line):
-        out.append(esc(line[pos:m.start()]))
+        out.append(esc(_show(line[pos:m.start()])))
         if m.group("ltext") is not None:
-            out.append(link(m.group("ltext"), m.group("url")))
+            out.append(link(_show(m.group("ltext")), _show(m.group("url"))))
         elif m.group("code") is not None:
-            out.append(f"<code>{esc(m.group('code'))}</code>")
+            out.append(f"<code>{escape(_show(m.group('code')), quote=False)}</code>")
         elif m.group("b2") is not None or m.group("b1") is not None:
-            out.append(f"<b>{esc(m.group('b2') or m.group('b1'))}</b>")
+            out.append(f"<b>{esc(_show(m.group('b2') or m.group('b1')))}</b>")
         else:
-            out.append(f"<i>{esc(m.group('i'))}</i>")
+            out.append(f"<i>{esc(_show(m.group('i')))}</i>")
         pos = m.end()
-    out.append(esc(line[pos:]))
+    out.append(esc(_show(line[pos:])))
     return "".join(out)
 
 
@@ -94,8 +106,8 @@ def md_to_html(md: str) -> str:
     MarkdownV2 escapes, or CommonMark-ish) into safe Telegram HTML, line by line so tags
     never span a line (which keeps `chunk` safe)."""
     lines = []
-    for raw in (md or "").replace("\r\n", "\n").split("\n"):
-        line = _MDV2_ESCAPE.sub(r"\1", raw)
+    for raw in _HIDDEN.sub("", md or "").replace("\r\n", "\n").split("\n"):
+        line = _MDV2_ESCAPE.sub(lambda m: chr(_HIDE + ord(m.group(1))), raw)
         heading = re.match(r"^\s{0,3}#{1,6}\s+(.*)$", line)
         if heading:
             lines.append(f"<b>{_inline(heading.group(1)).replace('<b>', '').replace('</b>', '')}</b>")
@@ -352,7 +364,9 @@ def render_memo(m: DDMemo) -> str:
         short.append(f"🚩 {esc(say[:1].upper() + say[1:])}")
     if len(flags) > 4:
         short.append(f"+{len(flags) - 4} more in details")
-    if not flags and not (o and o.status in ("dead", "collapsed")):
+    if m.incomplete:
+        short.append("ℹ️ Some checks couldn't run just now, so this is not the full picture")
+    elif not flags and not (o and o.status in ("dead", "collapsed")):
         short.append("✅ No red flags found" if m.facts else "No market data found")
     stats = [x for x in (join(("Cap ", (fact("Market cap") or "").split(" (")[0]), ("Liquidity ", fact("DEX liquidity"))),
                          join(("Holders ", fact("Holders")), ("Top 10 own ", "" if any("Concentrated" in f.label for f in flags)

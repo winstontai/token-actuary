@@ -228,12 +228,12 @@ def test_no_badge_for_real_data():
 
 
 def test_md_to_html_handles_telegram_and_markdownv2():
-    html = render.md_to_html("*Bold* and **also** _it_ `c<1>`\n# Head\n- item [src](https://x.io/a?b=1&c=2)\n"
+    html = render.md_to_html("*Bold* and **also** _it_ `c<1>`\n# Head\n- item [src](https://www.coingecko.com/a?b=1&c=2)\n"
                              "Top\\-10 \\(62\\.4%\\) [bad](javascript:alert(1)) a_b_c")
     assert_valid_html(html)
     assert "<b>Bold</b>" in html and "<b>also</b>" in html and "<i>it</i>" in html
     assert "<code>c&lt;1&gt;</code>" in html and "<b>Head</b>" in html
-    assert '<a href="https://x.io/a?b=1&amp;c=2">src</a>' in html
+    assert '<a href="https://www.coingecko.com/a?b=1&amp;c=2">src</a>' in html
     assert "Top-10 (62.4%)" in html and "a_b_c" in html
     assert 'href="javascript' not in html
 

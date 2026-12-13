@@ -28,6 +28,7 @@ Background scan, per wallet and token (state in data/watcher/memory.json):
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -35,6 +36,7 @@ from datetime import datetime, timedelta, timezone
 from .. import cg, survival
 from ..config import DATA_DIR
 from ..contracts import ExitWarning, Holding, Source, TokenRef, chance
+from ..limits import TTLCache
 from ..moves._common import cget, fmt_age, fmt_pct, fmt_pct_prob, fmt_usd, hours_since, num, parse_ts, read_json, write_json
 from . import rpc
 
@@ -77,10 +79,62 @@ _no_price: dict[str, float] = {}        # mint -> when we last found no price an
 NO_PRICE_RETRY_S = 6 * 3600
 
 
-def _price_onchain(mints: list[str]) -> dict[str, float]:
+_prices, _meta, _balances = TTLCache(20_000), TTLCache(5_000), TTLCache(500)
+PREFETCH_TTL = 180                      # how long one scan's shared answers are reused by its wallets
+MAX_TOKENS = 1500                       # exchanges and spam traps hold more: too costly to watch
+_liq_lock = threading.Lock()
+
+
+class WalletTooBig(ValueError):
+    pass
+
+
+def _cached_batches(cache: TTLCache, mints: list[str], ttl: float, fetch) -> dict:
+    """fetch(mints) for the ones not looked up within ttl. A mint without an answer is remembered as None."""
+    ask = [m for m in mints if cache.get(m, ttl) is None]
+    found = fetch(ask) if ask else {}
+    for m in ask:
+        cache.put(m, (found.get(m),))
+    return {m: v[0] for m in mints if (v := cache.get(m, ttl)) and v[0] is not None}
+
+
+def prefetch(wallets: list[tuple[str, str]]) -> None:
+    """Look up every watched wallet's tokens together: 100 per request instead of one wallet per request.
+    Only a saving, so a failure is left for the wallet's own scan to meet again."""
+    mints: set[str] = set()
+    for wallet, network in wallets:
+        try:
+            if network == "solana":
+                mints |= set(_token_amounts(wallet, PREFETCH_TTL))
+        except Exception as e:
+            log.info("prefetch: %s: %s", type(e).__name__, e)
+    ask = sorted(m for m in mints if m in _ever_priced or time.time() - _no_price.get(m, 0) > NO_PRICE_RETRY_S)
+    try:
+        prices = _price_onchain(ask, PREFETCH_TTL)
+        worth = {m for wallet, _ in wallets for m, n in (_balances.get(wallet, PREFETCH_TTL) or {}).items()
+                 if m not in KNOWN and n * prices.get(m, 0) >= MIN_VALUE_USD}
+        _metadata(sorted(worth), PREFETCH_TTL)
+    except (cg.DataUnavailable, cg.CoinGeckoError) as e:
+        log.info("prefetch: %s", e)
+
+
+def _token_amounts(wallet: str, ttl: float = 20) -> dict[str, float]:
+    if (hit := _balances.get(wallet, ttl)) is None:
+        hit = rpc.token_balances(wallet)
+        if len(hit) > MAX_TOKENS:
+            raise WalletTooBig(f"That wallet holds {len(hit):,} different tokens, too many for me to check.")
+        _balances.put(wallet, hit)
+    return dict(hit)
+
+
+def _price_onchain(mints: list[str], ttl: float = 60) -> dict[str, float]:
+    return _cached_batches(_prices, mints, ttl, _fetch_prices)
+
+
+def _fetch_prices(mints: list[str]) -> dict[str, float]:
     out: dict[str, float] = {}
     for i in range(0, len(mints), 100):
-        d = cget(f"/onchain/simple/networks/solana/token_price/{','.join(mints[i:i + 100])}", ttl=60)
+        d = cget(f"/onchain/simple/networks/solana/token_price/{','.join(mints[i:i + 100])}", ttl=0)
         for m, p in (((d.get("data") or {}).get("attributes") or {}).get("token_prices") or {}).items():
             if (v := num(p)) is not None:
                 out[m] = v
@@ -100,25 +154,30 @@ def _price_listed(mints: list[str]) -> dict[str, float]:
 
 
 def _metadata(mints: list[str], ttl: float = 600) -> dict[str, dict]:
+    return _cached_batches(_meta, mints, ttl, _fetch_metadata)
+
+
+def _fetch_metadata(mints: list[str]) -> dict[str, dict]:
     out: dict[str, dict] = {}
     for i in range(0, len(mints), 30):
-        d = cget(f"/onchain/networks/solana/tokens/multi/{','.join(mints[i:i + 30])}", ttl=ttl)
+        d = cget(f"/onchain/networks/solana/tokens/multi/{','.join(mints[i:i + 30])}", ttl=0)
         for x in d.get("data") or []:
             a = x.get("attributes") or {}
             out[a.get("address")] = a
     return out
 
 
-def get_holdings(wallet: str, network: str = "solana") -> list[Holding]:
+def get_holdings(wallet: str, network: str = "solana", ttl: float = 60) -> list[Holding]:
+    """ttl: how old (seconds) balances and prices may be."""
     if network != "solana":
         raise ValueError("wallet holdings are only supported on solana")
-    balances = rpc.token_balances(wallet)
+    balances = _token_amounts(wallet, ttl)
     sol = rpc.sol_balance(wallet)
     if sol > 0:
         balances[rpc.WSOL_MINT] = balances.get(rpc.WSOL_MINT, 0.0) + sol
     mints = sorted(balances, key=lambda m: (m not in KNOWN, m))
     ask = [m for m in mints if m in _ever_priced or time.time() - _no_price.get(m, 0) > NO_PRICE_RETRY_S]
-    prices = _price_onchain(ask) if ask else {}
+    prices = _price_onchain(ask, ttl) if ask else {}
     missing = [m for m in ask if m not in prices][:MAX_LISTED_LOOKUPS]
     if missing:
         try:
@@ -153,7 +212,14 @@ def _liq_trend(address: str, liquidity: float | None, now: datetime) -> tuple[fl
     """Store a snapshot and return (change vs oldest snapshot within the lookback, its time)."""
     if liquidity is None:
         return None, None
+    with _liq_lock:                                   # /watch and the background scan share this file
+        return _snapshot_liquidity(address, liquidity, now)
+
+
+def _snapshot_liquidity(address: str, liquidity: float, now: datetime) -> tuple[float | None, datetime | None]:
     snaps = read_json(LIQ_PATH, {})
+    for a in [a for a, r in snaps.items() if not r or now - datetime.fromisoformat(r[-1][0]) > LIQ_TREND_LOOKBACK]:
+        del snaps[a]
     rows = [r for r in snaps.get(address, []) if now - datetime.fromisoformat(r[0]) <= LIQ_TREND_LOOKBACK]
     trend = base_at = None
     old = [r for r in rows if now - datetime.fromisoformat(r[0]) >= timedelta(hours=1)]
@@ -352,7 +418,7 @@ def scan_wallet(wallet: str, network: str, memory: dict, now: datetime | None = 
     `memory` in place: the caller saves it after the alerts are safely queued."""
     now = now or datetime.now(timezone.utc)
     key = f"{network}:{wallet}"
-    scan = Scan(get_holdings(wallet, network))        # may raise: then nothing is remembered or lost
+    scan = Scan(get_holdings(wallet, network, PREFETCH_TTL))        # may raise: then nothing is remembered or lost
     first_scan = key not in memory
     known: dict[str, dict] = memory.setdefault(key, {})
     live = {h.token.address: h for h in scan.holdings if h.token.address not in EXCLUDED}
@@ -387,7 +453,7 @@ def scan_wallet(wallet: str, network: str, memory: dict, now: datetime | None = 
 def _reserves(mints: list[str], network: str) -> dict[str, float]:
     """Total liquidity per token, 30 per request."""
     out = {}
-    for m, a in _metadata(mints, ttl=60).items():
+    for m, a in _metadata(mints, PREFETCH_TTL).items():      # a fall is confirmed with fresh pools
         if (v := num(a.get("total_reserve_in_usd"))) is not None:
             out[m] = v
     return out
@@ -492,4 +558,4 @@ def big_moves(memory: dict, wallets: list[tuple[str, str]], events: list, now: d
     return out
 
 
-__all__ = ["get_holdings", "check_wallet", "scan_wallet", "big_moves", "load_memory", "save_memory", "is_dust", "MIN_VALUE_USD"]
+__all__ = ["get_holdings", "check_wallet", "scan_wallet", "big_moves", "prefetch", "WalletTooBig", "load_memory", "save_memory", "is_dust", "MIN_VALUE_USD"]

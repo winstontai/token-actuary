@@ -6,36 +6,69 @@ cached under data/dd_cache/ so a memo costs ~8 live calls, not 12.
 from __future__ import annotations
 
 import json
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
 from .. import cg
 from ..config import DATA_DIR
+from ..limits import TTLCache
 
 CACHE_DIR = DATA_DIR / "dd_cache"
 DAY = 24 * 3600
+LIVE_TTL = 120                     # many people ask about the same token at once
+_live = TTLCache(400)
+_lists: dict[Path, tuple[float, Any]] = {}      # parsed reference lists, reading 5 MB per question is slow
+_list_lock = threading.RLock()
+_failures = threading.local()
+
+
+def start_counting_failures() -> None:
+    _failures.paths = []
+
+
+def failures() -> list[str]:
+    """Requests that got no answer (not "unknown token") since start_counting_failures() in this thread."""
+    if not hasattr(_failures, "paths"):
+        _failures.paths = []
+    return _failures.paths
 
 
 def _cached(name: str, ttl: float, fetch) -> Any:
     path: Path = CACHE_DIR / f"{name}.json"
-    if path.is_file() and time.time() - path.stat().st_mtime < ttl:
-        try:
-            return json.loads(path.read_text(encoding="utf-8"))
-        except ValueError:
-            pass
-    data = fetch()
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data), encoding="utf-8")
-    return data
+    with _list_lock:                                # one person fetches, the others wait for it
+        if path.is_file() and time.time() - (at := path.stat().st_mtime) < ttl:
+            if path in _lists and _lists[path][0] == at:
+                return _lists[path][1]
+            try:
+                _lists[path] = (at, json.loads(path.read_text(encoding="utf-8")))
+                return _lists[path][1]
+            except ValueError:
+                pass
+        data = fetch()
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data), encoding="utf-8")
+        _lists[path] = (path.stat().st_mtime, data)
+        return data
 
 
 def safe_get(path: str, params: dict | None = None) -> Any | None:
-    """cg.get that returns None on 404/errors: one missing endpoint must not kill a memo."""
+    """cg.get that returns None on 404/errors: one missing endpoint must not kill a memo.
+    Errors other than "unknown token" are counted, so the memo can say it is incomplete."""
+    key = (path, json.dumps(params or {}, sort_keys=True))
+    if (hit := _live.get(key, LIVE_TTL)) is not None:
+        return hit
     try:
-        return cg.get(path, params)
-    except Exception:
+        data = cg.get(path, params)
+    except cg.QuotaExceeded:
+        raise
+    except Exception as e:
+        if not (isinstance(e, cg.CoinGeckoError) and e.not_found):
+            failures().append(path)
         return None
+    _live.put(key, data)
+    return data
 
 
 # ---- cached reference data ----

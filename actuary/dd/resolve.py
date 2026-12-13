@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from .. import cg
 from ..contracts import TokenRef
 from ..survival import COIN_OF
 from . import api
@@ -163,6 +164,17 @@ def _from_pools(query: str, network: str | None) -> Resolution | None:
 
 
 def resolve(query: str, network: str | None = None) -> Resolution:
+    """Raises TokenNotFound only when CoinGecko really answered "no such token"."""
+    api.start_counting_failures()
+    try:
+        return _resolve(query, network)
+    except TokenNotFound:
+        if api.failures():
+            raise cg.DataUnavailable("CoinGecko isn't answering right now.") from None
+        raise
+
+
+def _resolve(query: str, network: str | None) -> Resolution:
     q = query.strip().lstrip("$")
     if not q:
         raise TokenNotFound("Empty query.")

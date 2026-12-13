@@ -5,12 +5,44 @@ must come from the data you pass in; never ask it to estimate odds or prices.
 """
 from __future__ import annotations
 
+import os
+
 import anthropic
 
-from . import config  # noqa: F401  (loads .env so ANTHROPIC_API_KEY is visible)
+from .config import DATA_DIR   # importing config also loads .env, so ANTHROPIC_API_KEY is visible
+from .limits import DailyMeter
 
 MODEL = "claude-haiku-5-5"
 _client: anthropic.Anthropic | None = None
+
+
+# US dollars per million tokens (input, output), checked 2026-11. Prompts over 100k tokens cost 5x on Haiku 5.5.
+PRICES = {"claude-haiku-5-5": (0.10, 0.50)}
+UNKNOWN_PRICE = (10.0, 50.0)       # a model missing above counts as expensive, so the cap still holds
+DAILY_USD = float(os.environ.get("CLAUDE_DAILY_USD", "1"))
+SPENT = DailyMeter(DATA_DIR / "usage" / "claude_usd.json")
+
+
+class BudgetError(RuntimeError):
+    """Today's Claude budget is spent; callers fall back to their template."""
+
+
+def cost_usd(model: str, usage) -> float:
+    n = lambda k: getattr(usage, k, None) or 0  # noqa: E731
+    price_in, price_out = PRICES.get(model, UNKNOWN_PRICE)
+    written, read = n("cache_creation_input_tokens"), n("cache_read_input_tokens")
+    factor = 5 if model in PRICES and n("input_tokens") + written + read > 100_000 else 1
+    return factor * (price_in * (n("input_tokens") + 1.25 * written + 0.1 * read) + price_out * n("output_tokens")) / 1e6
+
+
+def create(api=None, **request):
+    """messages.create that counts what it costs and refuses once today's budget is spent."""
+    if SPENT.today() >= DAILY_USD:
+        raise BudgetError(f"today's Claude budget of ${DAILY_USD:g} is spent")
+    response = (api or client()).messages.create(**request)
+    if (usage := getattr(response, "usage", None)) is not None:
+        SPENT.add(cost_usd(request["model"], usage))
+    return response
 
 
 class RefusalError(RuntimeError):
@@ -24,13 +56,13 @@ class TruncatedError(RuntimeError):
 def client() -> anthropic.Anthropic:
     global _client
     if _client is None:
-        _client = anthropic.Anthropic()
+        _client = anthropic.Anthropic(timeout=45, max_retries=1)      # someone is waiting in a chat
     return _client
 
 
 def write(system: str, user: str, max_tokens: int = 4000, effort: str = "low") -> str:
     """One-shot text generation. `effort` low|medium|high. Thinking is on by default and counts toward max_tokens."""
-    response = client().messages.create(
+    response = create(
         model=MODEL,
         max_tokens=max_tokens,
         system=system,

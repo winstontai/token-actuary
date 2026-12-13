@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,22 +17,22 @@ from typing import Any, Callable
 
 from .. import cg
 from ..config import DATA_DIR
+from ..limits import TTLCache
 
 MOVES_DIR = DATA_DIR / "moves"
 MOVES_DIR.mkdir(parents=True, exist_ok=True)
 
-_mem: dict[str, tuple[float, Any]] = {}
+_mem = TTLCache(1500)
 
 
 def cget(path: str, params: dict | None = None, ttl: float = 60.0) -> Any:
     """Cached GET. `ttl` seconds; 0 disables the cache."""
     key = path + "?" + json.dumps(params or {}, sort_keys=True)
-    hit = _mem.get(key)
-    if ttl and hit and time.time() - hit[0] < ttl:
-        return hit[1]
+    if ttl and (hit := _mem.get(key, ttl)) is not None:
+        return hit
     data = cg.get(path, params)
     if ttl:
-        _mem[key] = (time.time(), data)
+        _mem.put(key, data)
     return data
 
 
@@ -60,7 +61,7 @@ def read_json(path: Path, default: Any) -> Any:
 
 def write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp = path.with_suffix(f"{path.suffix}.{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
     tmp.replace(path)
 
