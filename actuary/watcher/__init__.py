@@ -25,6 +25,7 @@ Thresholds (any one trigger sets the level):
          | (age >= 3d and vol/peak <= 0.05 and drawdown >= 0.90)
   warn   p7 >= 0.35 | p30 >= 0.60 | liquidity < $10k | liquidity trend <= -25%
          | (age >= 3d and vol/peak <= 0.20) | drawdown >= 0.70
+         | already 99%+ below its all-time peak but still trading (no p7/p30 then)
   watch  everything else that was checked
 Volume-vs-peak is ignored before day 3 (launch-day peaks always fade).
 Established tokens (liquidity >= $2M and age >= 180d) are capped at "watch".
@@ -183,12 +184,12 @@ def token_pattern(token: TokenRef, now: datetime | None = None) -> dict:
 
 # ---------------------------------------------------------------- assessment
 
-def assess(p7: float | None, p30: float | None, pat: dict) -> tuple[str, list[str]]:
+def assess(p7: float | None, p30: float | None, pat: dict, collapsed: bool = False) -> tuple[str, list[str]]:
     """Severity and the triggers that set it. Pure function (see thresholds in the module doc)."""
     age, liq, trend = pat.get("age_days"), pat.get("liquidity_usd"), pat.get("liq_trend")
     vvp, dd = pat.get("vol_vs_peak"), pat.get("drawdown")
     vol_ok = vvp is not None and age is not None and age >= MIN_AGE_FOR_VOLUME_DAYS
-    exit_t, warn_t = [], []
+    exit_t, warn_t = [], ["collapsed"] if collapsed else []
     if p7 is not None and p7 >= EXIT_P7:
         exit_t.append("p7")
     elif p7 is not None and p7 >= WARN_P7:
@@ -216,13 +217,17 @@ def assess(p7: float | None, p30: float | None, pat: dict) -> tuple[str, list[st
     return sev, exit_t + warn_t
 
 
+def _dead_pct(p: float) -> str:
+    return "<1%" if 0 < p < 0.005 else fmt_pct_prob(p)
+
+
 def _reason(token: TokenRef, sev: str, triggers: list[str], pat: dict, p7: float | None, p30: float | None,
             odds) -> str:
     parts = []
     if pat.get("age_days") is not None:
         parts.append(f"day {pat['age_days']:.0f}")
     if pat.get("vol_vs_peak") is not None:
-        parts.append(f"yesterday's volume {fmt_usd(pat['last_volume'])} = {fmt_pct_prob(pat['vol_vs_peak'])} "
+        parts.append(f"top-pool volume yesterday {fmt_usd(pat['last_volume'])} = {fmt_pct_prob(pat['vol_vs_peak'])} "
                      f"of peak day {fmt_usd(pat['peak_volume'])}")
     if pat.get("liquidity_usd") is not None:
         liq = f"liquidity {fmt_usd(pat['liquidity_usd'])}"
@@ -232,12 +237,14 @@ def _reason(token: TokenRef, sev: str, triggers: list[str], pat: dict, p7: float
     if pat.get("drawdown") is not None:
         parts.append(f"price {fmt_pct(-pat['drawdown'] * 100)} from 90-day high")
     if p7 is not None:
-        surv = f"similar tokens: {fmt_pct_prob(p7)} dead within 7 days"
+        surv = f"similar tokens: {_dead_pct(p7)} dead within 7 days"
         if p30 is not None:
-            surv += f", {fmt_pct_prob(p30)} within 30"
+            surv += f", {_dead_pct(p30)} within 30"
         if odds is not None and odds.is_stub:
             surv += " [preliminary survival model]"
         parts.append(surv)
+    if "collapsed" in triggers:
+        parts.append("already 99%+ below its all-time peak but still trading: a past loss, not a forecast")
     if "established" in triggers:
         parts.append("established token, capped at watch")
     return "; ".join(parts) or "no pattern data"
@@ -257,7 +264,7 @@ def check_holding(wallet: str, h: Holding) -> ExitWarning:
         pat = token_pattern(t)
     except Exception:
         pat = {}
-    sev, triggers = assess(p7, p30, pat)
+    sev, triggers = assess(p7, p30, pat, bool(odds and odds.collapsed))
     sources = [Source(f"{t.symbol or t.address} on GeckoTerminal", cg.token_page(t.network, t.address))]
     if pat.get("pool"):
         sources.append(Source("top pool (volume, price history)", cg.pool_page(t.network, pat["pool"])))

@@ -11,7 +11,7 @@ from html import escape
 
 from .. import cg
 from ..contracts import (DDMemo, ExitWarning, Holding, InsuranceQuote, MoveNote, Source,
-                         SurvivalOdds, TokenRef)
+                         SurvivalOdds, TokenRef, survival_chance)
 from .tools import PriceVerdict, WalletReport, pct, usd
 
 TELEGRAM_LIMIT = 4096
@@ -132,21 +132,26 @@ def chunk(text: str, limit: int = TELEGRAM_LIMIT - 96) -> list[str]:
 
 def render_odds(o: SurvivalOdds) -> str:
     alive = " · ".join(f"day {k}: <b>{pct(v)}</b>" for k, v in sorted(o.alive_at.items()))
-    cond = " · ".join(f"next {k}d: <b>{pct(v)}</b>" for k, v in sorted(o.conditional_alive.items()))
-    lines = [
-        badge(o) + token_line(o.token),
-        f"Cohort: {esc(o.cohort_label)} (<b>{o.cohort_size:,}</b> launches)",
-        f"Alive at {alive}",
-    ]
+    cond = " · ".join(f"next {k}d: <b>{esc(survival_chance(v, pct))}</b>" for k, v in sorted(o.conditional_alive.items()))
+    size, label = o.curve_size or o.cohort_size, o.curve_label or o.cohort_label
+    lines = [badge(o) + token_line(o.token),
+             f"Compared with: {esc(label)}" + (f" (<b>{size:,}</b> tokens)" if size and not o.curve_label else "")]
+    if alive:
+        lines.append(f"Alive at {alive}")
     if o.median_lifespan_days is not None:
         lines.append(f"Median lifespan: <b>{o.median_lifespan_days:g} days</b>")
-    lines.append(f"This token is <b>{o.age_days:g} days</b> old. Chance it survives {cond}")
+    lines.append(f"This token is <b>{o.age_days:g} days</b> old." + (f" Chance it survives {cond}" if cond else ""))
+    if cond and o.curve_label:
+        lines.append(f"<i>Survival chances from here are based on {esc(o.cohort_label)}.</i>")
     for flag in o.hazard_flags:
         lines.append(f"⚠️ {esc(flag)}")
     return "\n".join(lines) + "\n" + sources_block(o.sources)
 
 
 def render_quote(q: InsuranceQuote) -> str:
+    if not q.available:   # never show the placeholder $0 premium / 0% as if they were odds
+        return "\n".join([badge(q) + token_line(q.token),
+                          f"🛡 <b>No quote.</b> {esc(q.refusal)}"])
     return "\n".join([
         badge(q) + token_line(q.token),
         f"🛡 Cover <b>{usd(q.coverage_usd)}</b> for <b>{q.days} days</b>: premium <b>{usd(q.premium_usd)}</b>",

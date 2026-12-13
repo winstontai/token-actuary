@@ -223,5 +223,29 @@ def test_old_listed_token_uses_listed_cohort_with_sane_odds(fake):
     o = survival.get_survival_odds(t)
     assert "CoinGecko" in o.cohort_label and 1390 <= o.age_days <= 1401
     assert o.conditional_alive[30] >= 0.8   # established coins rarely die within a month
+    # the from-listing curve belongs to a different group than the odds, and the memo says so
+    assert o.curve_label and o.curve_label != o.cohort_label and o.curve_size > o.cohort_size
+    from types import SimpleNamespace
+    from actuary.dd.memo import survival_block
+    first, second = survival_block(SimpleNamespace(token=t), o, None).split("\n")[:2]
+    assert f"{o.curve_size:,} past tokens" in first and o.cohort_label not in first
+    assert o.cohort_label in second and "100%" not in second
     q = survival.quote_insurance(t, 1000)
     assert q.premium_usd < 300
+
+
+@pytest.mark.skipif(survival.load_table("listed") is None, reason="listed table not fitted")
+def test_collapsed_but_trading_token_gets_no_forecast(fake):
+    # the HNT case: 99%+ below its peak, still trading millions a day
+    d = _fake_fetch(30, [5e6] * 31)
+    d["chart"] = _chart(1400, 2e6, 3e7)
+    d["chart"]["prices"] = [[t, 50.0 if i < 100 else 0.2] for i, (t, _) in enumerate(d["chart"]["prices"])]
+    d["coingecko_id"] = "oldcoin"
+    fake(d)
+    t = TokenRef("solana", "FALLEN", symbol="FLN")
+    o = survival.get_survival_odds(t)
+    assert o.collapsed and o.conditional_alive == {}
+    assert any("99.6% below its peak" in f and "still trades" in f for f in o.hazard_flags)
+    assert not any("ALREADY DEAD" in f for f in o.hazard_flags)
+    q = survival.quote_insurance(t, 500)
+    assert not q.available and "99%+" in q.refusal

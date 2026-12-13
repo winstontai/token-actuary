@@ -248,6 +248,8 @@ def scan_once(subs: dict[int, list[dict]]) -> list[tuple[int, str, str]]:
         mine = {(w["wallet"], w["network"]) for w in ws}
         for wn in mine:
             for w in warnings.get(wn, []):
+                if w.severity == "watch":   # checked and fine: not worth a message
+                    continue
                 out.append((chat_id, f"warn:{w.wallet}:{w.token.address}:{w.severity}", render.render_warning(w)))
         for n in notes:
             if holders.get(_key(n.event.token), set()) & mine:

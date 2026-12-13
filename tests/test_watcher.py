@@ -149,3 +149,15 @@ def test_liquidity_trend_snapshots(tmp_path, monkeypatch):
     assert trend == pytest.approx(-0.6) and since == t0
     trend, _ = watcher._liq_trend("M", 40_000.0, t0 + timedelta(days=9))   # first snapshot aged out
     assert trend == pytest.approx(0.0)
+
+
+def test_collapsed_token_warns_without_fake_probabilities(wallet, monkeypatch):
+    def fallen(t):
+        o = _odds()(t)
+        o.conditional_alive, o.collapsed = {}, True
+        return o
+    monkeypatch.setattr(survival, "get_survival_odds", fallen)
+    by = {w.token.address: w for w in watcher.check_wallet(wallet)}
+    assert by[GODS].severity == "warn" and by[GODS].prob_dead_within == {}
+    assert "past loss" in by[GODS].reason and "dead within" not in by[GODS].reason
+    assert watcher.assess(None, None, {"liquidity_usd": 500.0}, True)[0] == "exit"   # other triggers still work

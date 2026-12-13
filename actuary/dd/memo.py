@@ -9,7 +9,7 @@ import json
 import os
 import re
 
-from ..contracts import InsuranceQuote, SurvivalOdds
+from ..contracts import InsuranceQuote, SurvivalOdds, survival_chance
 from .facts import SECTIONS, Snapshot
 from .fmt import age_text, esc, share, src_link
 
@@ -24,7 +24,8 @@ def survival_block(snap: Snapshot, odds: SurvivalOdds | None, quote: InsuranceQu
         return f"*Survival ({sym}):* odds unavailable ({esc(error or 'model error')})."
     src = odds.sources[0].url if odds.sources else ""
     horizon = 90 if 90 in odds.alive_at else max(odds.alive_at) if odds.alive_at else None
-    parts = [f"*Survival ({sym}):* of {odds.cohort_size:,} similar launches ({esc(odds.cohort_label)})"]
+    size, label = odds.curve_size or odds.cohort_size, odds.curve_label or odds.cohort_label
+    parts = [f"*Survival ({sym}):* " + (f"of {size:,} past tokens ({esc(label)})" if size else esc(label))]
     if horizon is not None:
         parts.append(f", {share(odds.alive_at[horizon])} were alive at {horizon} days")
     if odds.median_lifespan_days is not None:
@@ -32,11 +33,14 @@ def survival_block(snap: Snapshot, odds: SurvivalOdds | None, quote: InsuranceQu
     parts.append(". " + src_link(src) if src else ".")
     lines = ["".join(parts)]
     if odds.conditional_alive:
-        cond = ", ".join(f"{share(p)} to last {d} more days" for d, p in sorted(odds.conditional_alive.items()))
-        lines.append(f"At {age_text(odds.age_days)} old: {cond}.")
+        cond = ", ".join(f"{survival_chance(p, share)} to last {d} more days" for d, p in sorted(odds.conditional_alive.items()))
+        basis = f" (based on {esc(odds.cohort_label)})" if odds.curve_label else ""
+        lines.append(f"At {age_text(odds.age_days)} old: {cond}{basis}.")
     for h in odds.hazard_flags[:3]:
         lines.append(f"- {esc(h)}")
-    if quote is not None:
+    if quote is not None and not quote.available:
+        lines.append(f"*Insurance:* no quote. {esc(quote.refusal)}")
+    elif quote is not None:
         lines.append(f"*Insurance:* covering ${quote.coverage_usd:,.0f} for {quote.days} days costs "
                      f"${quote.premium_usd:,.2f} ({share(quote.death_prob)} chance it dies in that window).")
     if odds.is_stub or (quote is not None and quote.is_stub):

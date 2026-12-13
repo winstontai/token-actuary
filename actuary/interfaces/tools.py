@@ -21,7 +21,7 @@ from typing import Any, Callable
 
 from .. import cg, dd, moves, survival, watcher
 from ..contracts import (DDMemo, ExitWarning, Holding, InsuranceQuote, MoveNote,
-                         Source, SurvivalOdds, TokenRef, to_dict)
+                         Source, SurvivalOdds, TokenRef, survival_chance, to_dict)
 
 log = logging.getLogger(__name__)
 
@@ -79,7 +79,10 @@ def clean_wallet(wallet: str) -> str:
 
 
 def resolve(query: str, network: str | None = None) -> TokenRef:
-    return dd.resolve_token(_clean_query(query), _clean_network(network))
+    try:
+        return dd.resolve_token(_clean_query(query), _clean_network(network))
+    except dd.TokenNotFound as exc:
+        raise ToolInputError(str(exc)) from exc
 
 
 # --------------------------------------------------------------------------- core (dataclasses)
@@ -89,7 +92,10 @@ def odds_for(query: str, network: str | None = None) -> SurvivalOdds:
 
 
 def memo_for(query: str, network: str | None = None) -> DDMemo:
-    return dd.build_memo(_clean_query(query), _clean_network(network))
+    try:
+        return dd.build_memo(_clean_query(query), _clean_network(network))
+    except dd.TokenNotFound as exc:
+        raise ToolInputError(str(exc)) from exc
 
 
 def quote_for(query: str, coverage_usd: float, days: int = 30, network: str | None = None) -> InsuranceQuote:
@@ -212,7 +218,7 @@ def get_survival_odds(query: str, network: str | None = None) -> dict:
     d = to_dict(o)
     d["display"] = {
         "alive_at": {f"day {k}": pct(v) for k, v in sorted(o.alive_at.items())},
-        "conditional_alive": {f"next {k} days": pct(v) for k, v in sorted(o.conditional_alive.items())},
+        "conditional_alive": {f"next {k} days": survival_chance(v, pct) for k, v in sorted(o.conditional_alive.items())},
     }
     return d
 
@@ -236,6 +242,9 @@ def insurance_quote(query: str, coverage_usd: float, days: int = 30, network: st
     d = to_dict(q)
     d["display"] = {"death_prob": pct(q.death_prob), "premium": usd(q.premium_usd),
                     "coverage": usd(q.coverage_usd)}
+    d["available"] = q.available
+    if not q.available:   # placeholders must not reach an agent looking like "0% risk, free"
+        d.update(death_prob=None, premium_usd=None, display={})
     return d
 
 
@@ -263,7 +272,9 @@ DESCRIPTIONS: dict[str, str] = {
         "cohort of similar past launches (cohort_label, cohort_size), the share still alive at day 30/90/180 "
         "(alive_at, as fractions 0-1), median lifespan, this token's age in days, the chance it survives the "
         "next 7/30 days given it is alive today (conditional_alive), hazard flags such as a live mint "
-        "authority, and source links. `display` holds the same odds pre-formatted as percentages. Use it "
+        "authority, and source links. When curve_label is set, alive_at and the median describe that "
+        "broader group (curve_size tokens), while cohort_label only describes conditional_alive: never "
+        "mix the two groups' numbers. `display` holds the same odds pre-formatted as percentages. Use it "
         "whenever someone asks if a long-tail token is safe, will last, or is worth buying or holding."),
     "due_diligence": (
         "Full due-diligence memo for a token: holder concentration, authorities, liquidity, socials and "

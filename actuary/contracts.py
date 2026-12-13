@@ -51,6 +51,13 @@ class SurvivalOdds:
     hazard_flags: list[str] = field(default_factory=list)  # "mint authority live (halves odds)"
     sources: list[Source] = field(default_factory=list)
     is_stub: bool = False
+    # Set when alive_at / median come from a different (broader) cohort than
+    # cohort_label, which then only describes conditional_alive and the quote.
+    curve_label: str | None = None
+    curve_size: int | None = None
+    # Price already fell 99%+ from its peak (our death rule) but the token still
+    # trades: a past event, so conditional_alive is empty and there is no quote.
+    collapsed: bool = False
 
 
 @dataclass
@@ -62,6 +69,16 @@ class InsuranceQuote:
     premium_usd: float
     explanation: str
     is_stub: bool = False
+
+    @property
+    def available(self) -> bool:
+        """False when the model refused to price it: death_prob/premium are then placeholders."""
+        return not self.explanation.startswith("NO QUOTE")
+
+    @property
+    def refusal(self) -> str:
+        """Why there is no quote (only meaningful when not available)."""
+        return self.explanation.removeprefix("NO QUOTE: ")
 
 
 @dataclass
@@ -110,6 +127,11 @@ class ExitWarning:
     prob_dead_within: dict[int, float]   # {7: 0.81}
     sources: list[Source] = field(default_factory=list)
     is_stub: bool = False
+
+
+def survival_chance(p: float, fmt) -> str:
+    """Format a survival probability; a finite cohort never justifies printing 100%."""
+    return ">99%" if p >= 0.995 else fmt(p)
 
 
 def to_dict(obj) -> dict:

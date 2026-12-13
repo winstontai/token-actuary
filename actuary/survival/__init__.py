@@ -264,9 +264,16 @@ def _classify(token: TokenRef, d: dict) -> dict:
             out["flags"].append(f"cohort is Solana launches; {token.network} is not modelled separately")
 
     dead = M.dead_days(series, alive_until)
-    dur, died = M.lifetime(dead, complete_days=max(0, (now.date() - series.start).days))
+    complete = max(0, (now.date() - series.start).days)
+    dur, died = M.lifetime(dead, complete_days=complete)
     out["dead_now"] = bool(died and (d.get("ohlcv") or cs))
-    if out["dead_now"]:
+    fall = M.collapse(series, complete) if out["dead_now"] else None
+    out["collapsed"] = bool(fall)
+    if fall:
+        out["flags"].append(f"ALREADY COLLAPSED: price is {int(fall[0] * 1000) / 10:.1f}% below its peak, which our rule counts "
+                            f"as dead, but it still trades (about ${fall[1]:,.0f} a day). That is a past loss, "
+                            "not a forecast, so no forward odds are given")
+    elif out["dead_now"]:
         out["flags"].append(f"ALREADY DEAD by our rule since day {dur}: {M.DEAD_RUN_DAYS}+ straight days with "
                             f"< ${M.DEAD_VOLUME_USD:,.0f} volume or -99% from peak")
 
@@ -324,7 +331,7 @@ def _odds(token: TokenRef) -> tuple[SurvivalOdds, dict]:
     flags = list(c["flags"])
     srcs: set[str] = set()
     extrap: set[int] = set()
-    for n_more in (7, 30, 90):
+    for n_more in () if c["collapsed"] else (7, 30, 90):
         v, src, used = (0.0, None, age) if c["dead_now"] else _conditional_chain(c["table"], c["chain"], age, n_more)
         if v is not None:
             cond[n_more] = v
@@ -343,9 +350,6 @@ def _odds(token: TokenRef) -> tuple[SurvivalOdds, dict]:
         f"Survival table: {coh['label']} (Kaplan-Meier, fitted {meta['generated_at'][:10]}; "
         f"{meta['death_rule']['text']})", meta["api_source"])]
     horizons = (30, 90, 180, 365, 730, 1825) if c["table"] == "listed" else (7, 30, 90, 180, 365)
-    if hz:
-        flags.append(f"alive_at counts from listing day, for {coh['label']}; conditional odds and the "
-                     f"quote use {hz['label']}")
     odds = SurvivalOdds(
         token=token,
         cohort_label=hz["label"] if hz else coh["label"],
@@ -357,6 +361,9 @@ def _odds(token: TokenRef) -> tuple[SurvivalOdds, dict]:
         hazard_flags=flags,
         sources=sources,
         is_stub=False,
+        curve_label=coh["label"] if hz else None,
+        curve_size=coh["n"] if hz else None,
+        collapsed=c["collapsed"],
     )
     c["cohort"] = coh
     return odds, c
@@ -374,7 +381,12 @@ def quote_insurance(token: TokenRef, coverage_usd: float, days: int = 30) -> Ins
         return InsuranceQuote(token=token, coverage_usd=coverage_usd, days=days, death_prob=0.0,
                               premium_usd=0.0, is_stub=False, explanation=(
                                   f"NO QUOTE: {name} is an established token and we have no comparable "
-                                  "historical cohort to price it from (death_prob/premium are placeholders)."))
+                                  "historical cohort to price it from."))
+    if c["collapsed"]:
+        return InsuranceQuote(token=token, coverage_usd=coverage_usd, days=days, death_prob=0.0,
+                              premium_usd=0.0, is_stub=False, explanation=(
+                                  f"NO QUOTE: {name} has already fallen 99%+ from its peak, which our model counts "
+                                  "as dead. It still trades, but there is nothing left to insure against."))
     if c["dead_now"]:
         p_alive, basis = 0.0, None
     else:
@@ -389,7 +401,7 @@ def quote_insurance(token: TokenRef, coverage_usd: float, days: int = 30) -> Ins
     else:
         who = (f"monthly check-ins of {basis}" if used is None else
                f"{basis} that were still alive at age {used} days")
-        expl = (f"Among {who}, {p:.1%} died within the next {days} days, so ${coverage_usd:,.0f} of "
-                f"cover costs ${coverage_usd:,.0f} x {p:.1%} x {LOADING} loading = ${premium:,.2f}.")
+        expl = (f"Among {who}, {p:.2%} died within the next {days} days, so ${coverage_usd:,.0f} of "
+                f"cover costs ${coverage_usd:,.0f} x {p:.2%} x {LOADING} loading = ${premium:,.2f}.")
     return InsuranceQuote(token=token, coverage_usd=coverage_usd, days=days, death_prob=p,
                           premium_usd=premium, explanation=expl, is_stub=False)

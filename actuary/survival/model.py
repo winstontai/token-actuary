@@ -95,6 +95,18 @@ def lifetime(dead: list[bool], run_days: int = DEAD_RUN_DAYS, complete_days: int
     return last_alive, False
 
 
+def collapse(s: Daily, complete_days: int) -> tuple[float, float] | None:
+    """(drawdown from peak, median daily volume of the last DEAD_RUN_DAYS complete days) when a
+    token is down RUG_DRAWDOWN+ but still trades on most of those days; else None."""
+    vols = sorted(s.vol[max(0, complete_days - DEAD_RUN_DAYS):complete_days])
+    priced = [c for c in s.close if c]
+    peak = max((c for c, v in zip(s.close, s.vol) if c and v >= DEAD_VOLUME_USD), default=0.0)
+    if not vols or not priced or not peak:
+        return None
+    drawdown, median_vol = 1 - priced[-1] / peak, vols[len(vols) // 2]
+    return (drawdown, median_vol) if drawdown >= RUG_DRAWDOWN and median_vol >= DEAD_VOLUME_USD else None
+
+
 def revived_after_death(dead: list[bool], death_day: int, run_days: int = DEAD_RUN_DAYS) -> bool:
     """True if the token had another run of >= 3 live days after its death."""
     live = 0

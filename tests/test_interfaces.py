@@ -478,3 +478,50 @@ def test_unverified_numbers_matching_rules():
     assert agent_mod.unverified_numbers("9% alive", evidence) == []          # rounded display of 9.3%
     assert agent_mod.unverified_numbers("12.5% alive", evidence) == ["12.5"]
     assert agent_mod.unverified_numbers("addr DezXAZ8z7Pnr", evidence) == []  # digits inside addresses ignored
+
+
+# --------------------------------------------------------------------------- regressions from the first live run
+
+def test_unknown_token_is_reported_as_unknown(monkeypatch):
+    def missing(*a, **k):
+        raise tools.dd.TokenNotFound('No token matches "nope".')
+    monkeypatch.setattr(tools.dd, "resolve_token", missing)
+    monkeypatch.setattr(tools.dd, "build_memo", missing)
+    for call in (lambda: tools.odds_for("nope"), lambda: tools.memo_for("nope")):
+        with pytest.raises(tools.ToolInputError, match="No token matches"):
+            call()
+
+
+def test_unavailable_quote_never_looks_like_zero_risk(monkeypatch):
+    q = InsuranceQuote(token=_token(), coverage_usd=1000, days=30, death_prob=0.0, premium_usd=0.0,
+                       explanation="NO QUOTE: no comparable cohort")
+    html = render.render_quote(q)
+    assert "No quote" in html and "$0" not in html and "0%" not in html
+    monkeypatch.setattr(tools, "quote_for", lambda *a, **k: q)
+    d = tools.insurance_quote("WIF", 1000)
+    assert d["available"] is False and d["death_prob"] is None and d["premium_usd"] is None
+
+
+def test_odds_attribute_the_curve_to_its_own_cohort():
+    o = _odds(_token(), stub=False)
+    o.cohort_label, o.cohort_size = "big coins (n=39)", 39
+    o.curve_label, o.curve_size = "all listed coins (n=1,334)", 1334
+    compared, chances = render.render_odds(o).split("Alive at")
+    assert "all listed coins" in compared and "big coins" not in compared
+    assert "big coins" in chances
+
+
+def test_odds_without_a_cohort_have_no_empty_lines():
+    o = _odds(_token(), stub=False)
+    o.alive_at, o.conditional_alive, o.cohort_size, o.median_lifespan_days = {}, {}, 0, None
+    html = render.render_odds(o)
+    assert "Alive at" not in html and "Chance it survives" not in html
+
+
+def test_scan_does_not_message_about_healthy_holdings(monkeypatch):
+    calm = _warnings(WALLET)[0]
+    calm.severity = "watch"
+    monkeypatch.setattr(bot.watcher, "check_wallet", lambda *a: [calm, *_warnings(WALLET)])
+    monkeypatch.setattr(bot.watcher, "get_holdings", lambda *a: [])
+    out = bot.scan_once({1: [{"wallet": WALLET, "network": "solana"}]})
+    assert len(out) == 1 and "WARN" in out[0][2]
