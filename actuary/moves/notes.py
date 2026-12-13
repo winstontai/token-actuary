@@ -75,7 +75,7 @@ def write_note(event: MoveEvent, drivers: list[Fact], survival: str | None) -> t
     data = payload(event, drivers, survival)
     blob = json.dumps(data, ensure_ascii=False, indent=1)
     try:
-        text = llm.write(SYSTEM, "Write the note from this data:\n" + blob, max_tokens=1500, effort="low")
+        text = llm.write(SYSTEM, "Write the note from this data:\n" + blob, max_tokens=3000, effort="low")
     except Exception:
         return template(event, drivers, survival), False
     if text and numbers_ok(text, blob) and ("](http" in text or not drivers) and len(text) < 1500:

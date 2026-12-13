@@ -136,15 +136,13 @@ class Agent:
         return llm.MODEL
 
     def _create(self, messages: list[dict]):
-        return self.client.beta.messages.create(
+        return self.client.messages.create(
             model=self._model(),
             max_tokens=MAX_TOKENS,
             system=SYSTEM,
             tools=tools.anthropic_tools(),
             messages=messages,
             output_config={"effort": self.effort},
-            betas=["server-side-fallback-2026-07-01"],
-            fallbacks="default",
         )
 
     @staticmethod

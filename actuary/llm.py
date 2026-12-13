@@ -9,12 +9,16 @@ import anthropic
 
 from . import config  # noqa: F401  (loads .env so ANTHROPIC_API_KEY is visible)
 
-MODEL = "claude-opus-5-5"
+MODEL = "claude-haiku-5-5"
 _client: anthropic.Anthropic | None = None
 
 
 class RefusalError(RuntimeError):
     pass
+
+
+class TruncatedError(RuntimeError):
+    """Output hit max_tokens; callers fall back to their template."""
 
 
 def client() -> anthropic.Anthropic:
@@ -25,16 +29,16 @@ def client() -> anthropic.Anthropic:
 
 
 def write(system: str, user: str, max_tokens: int = 4000, effort: str = "low") -> str:
-    """One-shot text generation. `effort` low|medium|high (Opus 5.5 thinking is always on)."""
-    response = client().beta.messages.create(
+    """One-shot text generation. `effort` low|medium|high. Thinking is on by default and counts toward max_tokens."""
+    response = client().messages.create(
         model=MODEL,
         max_tokens=max_tokens,
         system=system,
         messages=[{"role": "user", "content": user}],
         output_config={"effort": effort},
-        betas=["server-side-fallback-2026-07-01"],
-        fallbacks="default",
     )
     if response.stop_reason == "refusal":
         raise RefusalError(str(getattr(response, "stop_details", "")))
+    if response.stop_reason == "max_tokens":
+        raise TruncatedError(f"output cut off at {max_tokens} tokens")
     return "".join(b.text for b in response.content if b.type == "text").strip()

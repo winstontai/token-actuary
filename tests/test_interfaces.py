@@ -426,7 +426,7 @@ class FakeClaude:
     def __init__(self, responses):
         self.responses = list(responses)
         self.requests = []
-        self.beta = SimpleNamespace(messages=SimpleNamespace(create=self._create))
+        self.messages = SimpleNamespace(create=self._create)
 
     def _create(self, **kwargs):
         self.requests.append({**kwargs, "messages": list(kwargs["messages"])})
@@ -443,11 +443,12 @@ def test_agent_runs_tools_then_answers(parts):
         SimpleNamespace(stop_reason="end_turn", content=[
             block("text", text="Of 4,212 similar launches, 9% were alive at 90 days; 55% survive the next 7.")]),
     ])
-    reply = agent_mod.Agent(client=fake, model="claude-opus-5-5").answer("should I buy WIF?")
+    reply = agent_mod.Agent(client=fake, model="claude-haiku-5-5").answer("should I buy WIF?")
     assert reply.text.startswith("Of 4,212") and reply.unverified == [] and reply.is_stub
 
     first = fake.requests[0]
-    assert first["model"] == "claude-opus-5-5" and {t["name"] for t in first["tools"]} == set(tools.HANDLERS)
+    assert "fallbacks" not in first and "betas" not in first          # unsupported on Haiku 5.5
+    assert first["model"] == "claude-haiku-5-5" and {t["name"] for t in first["tools"]} == set(tools.HANDLERS)
     results = fake.requests[1]["messages"][-1]["content"]
     assert [r["tool_use_id"] for r in results] == ["t1", "t2"]          # all results in one user turn
     assert json.loads(results[0]["content"])["cohort_size"] == 4212

@@ -138,7 +138,7 @@ def llm_body(snap: Snapshot) -> tuple[str | None, str]:
     payload_text = json.dumps(_payload(snap), ensure_ascii=False, indent=1)
     try:
         from .. import llm
-        body = llm.write(SYSTEM, "Facts JSON:\n" + payload_text, max_tokens=2000, effort="low")
+        body = llm.write(SYSTEM, "Facts JSON:\n" + payload_text, max_tokens=4000, effort="low")
     except Exception as e:   # no key, network, refusal: degrade to the template
         return None, f"llm unavailable: {type(e).__name__}"
     problems = check_body(body or "", payload_text)
