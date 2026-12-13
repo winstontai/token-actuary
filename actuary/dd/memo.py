@@ -9,7 +9,7 @@ import json
 import os
 import re
 
-from ..contracts import InsuranceQuote, SurvivalOdds, survival_chance
+from ..contracts import SurvivalOdds, survival_chance
 from .facts import SECTIONS, Snapshot
 from .fmt import age_text, esc, share, src_link
 
@@ -17,8 +17,7 @@ TELEGRAM_LIMIT = 4000   # Telegram caps a message at 4096 chars
 MAX_BODY = 3400
 
 
-def survival_block(snap: Snapshot, odds: SurvivalOdds | None, quote: InsuranceQuote | None,
-                   error: str | None = None) -> str:
+def survival_block(snap: Snapshot, odds: SurvivalOdds | None, error: str | None = None) -> str:
     sym = esc(snap.token.symbol or snap.token.name or "token")
     if odds is None:
         return f"*Survival ({sym}):* odds unavailable ({esc(error or 'model error')})."
@@ -38,12 +37,7 @@ def survival_block(snap: Snapshot, odds: SurvivalOdds | None, quote: InsuranceQu
         lines.append(f"At {age_text(odds.age_days)} old: {cond}{basis}.")
     for h in odds.hazard_flags[:3]:
         lines.append(f"- {esc(h)}")
-    if quote is not None and not quote.available:
-        lines.append(f"*Insurance:* no quote. {esc(quote.refusal)}")
-    elif quote is not None:
-        lines.append(f"*Insurance:* covering ${quote.coverage_usd:,.0f} for {quote.days} days costs "
-                     f"${quote.premium_usd:,.2f} ({share(quote.death_prob)} chance it dies in that window).")
-    if odds.is_stub or (quote is not None and quote.is_stub):
+    if odds.is_stub:
         lines.append("_Survival numbers are placeholders until the model ships._")
     return "\n".join(lines)
 
@@ -97,7 +91,7 @@ If a url does not start with http, write it in plain parentheses instead of a li
 - Start with a one-line plain-English verdict (no numbers needed), then a *Red flags* list (every flag given, \
 each with its link), then the most decision-relevant facts grouped as *Market*, *Liquidity*, *Holders*, \
 *Safety*, *Comparables* (skip empty groups). Use "- " bullets.
-- Do not repeat the survival odds or the insurance quote; they are printed above your text.
+- Do not repeat the survival odds; they are printed above your text.
 - At most 1800 characters. No emoji. No investment advice; describe risk, do not tell the reader to buy or sell."""
 
 NUM = re.compile(r"\d+(?:[.,]\d+)*")
@@ -151,8 +145,8 @@ def llm_body(snap: Snapshot) -> tuple[str | None, str]:
     return body, "llm"
 
 
-def render(snap: Snapshot, odds, quote, alternatives, note, survival_error=None) -> tuple[str, str]:
-    head = "\n".join([survival_block(snap, odds, quote, survival_error), "", header(snap, alternatives, note), ""])
+def render(snap: Snapshot, odds, alternatives, note, survival_error=None) -> tuple[str, str]:
+    head = "\n".join([survival_block(snap, odds, survival_error), "", header(snap, alternatives, note), ""])
     budget = min(MAX_BODY, TELEGRAM_LIMIT - len(head) - 1)
     body, how = llm_body(snap)
     if body is None or len(body) > budget:

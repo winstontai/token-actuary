@@ -227,7 +227,7 @@ def test_old_listed_token_uses_listed_cohort_with_sane_odds(fake):
     assert o.curve_label and o.curve_label != o.cohort_label and o.curve_size > o.cohort_size
     from types import SimpleNamespace
     from actuary.dd.memo import survival_block
-    first, second = survival_block(SimpleNamespace(token=t), o, None).split("\n")[:2]
+    first, second = survival_block(SimpleNamespace(token=t), o).split("\n")[:2]
     assert f"{o.curve_size:,} past tokens" in first and o.cohort_label not in first
     assert o.cohort_label in second and "100%" not in second
     q = survival.quote_insurance(t, 1000)

@@ -112,7 +112,7 @@ def test_memo_shape(replay, name, address):
     assert not m.is_stub and m.token.address == address
     assert m.markdown.startswith("*Survival (")                 # survival line first
     assert "12% were alive at 90 days" in m.markdown.split("\n")[0]
-    assert "$400.00" in m.markdown and m.quote.premium_usd == 400.0
+    assert "nsurance" not in m.markdown and m.quote.premium_usd == 400.0
     assert len(m.markdown) < 4096                              # one Telegram message
     for f in m.facts:                                          # every figure has a source
         assert f.source.url.startswith(("https://www.coingecko.com", "https://www.geckoterminal.com", "coingecko-api:"))
@@ -187,7 +187,7 @@ def test_llm_body_used_when_it_only_uses_given_facts(replay, monkeypatch):
         seen.update(effort=effort, user=user)
         return good
     monkeypatch.setattr(llm, "write", fake_write)
-    md, how = memo.render(snap, fake_odds(snap.token), fake_quote(snap.token, 1000), [], None)
+    md, how = memo.render(snap, fake_odds(snap.token), [], None)
     assert how == "llm" and md.endswith(good) and md.startswith("*Survival")
     assert seen["effort"] == "low" and price.value in seen["user"]
 
@@ -200,7 +200,7 @@ def test_llm_body_rejected_falls_back_to_template(replay, monkeypatch, bad):
     snap = _bonk_snapshot(replay)
     monkeypatch.delenv("DD_NO_LLM")
     monkeypatch.setattr(llm, "write", lambda *a, **k: bad)
-    md, how = memo.render(snap, fake_odds(snap.token), fake_quote(snap.token, 1000), [], None)
+    md, how = memo.render(snap, fake_odds(snap.token), [], None)
     assert how.startswith("llm output rejected") and bad not in md and "*Red flags" in md
 
 
@@ -210,7 +210,7 @@ def test_llm_unavailable_falls_back(replay, monkeypatch):
     def no_key(*a, **k):
         raise TypeError("Could not resolve authentication method")
     monkeypatch.setattr(llm, "write", no_key)
-    md, how = memo.render(snap, fake_odds(snap.token), fake_quote(snap.token, 1000), [], None)
+    md, how = memo.render(snap, fake_odds(snap.token), [], None)
     assert how == "llm unavailable: TypeError" and "*Market*" in md
 
 

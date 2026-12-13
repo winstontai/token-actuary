@@ -281,12 +281,11 @@ def render_quote(q: InsuranceQuote) -> str:
     else:
         short.append(f"{risk_level(q.death_prob, q.days)}: {out_of(q.death_prob)} chance it dies within "
                      f"{q.days} day{'' if q.days == 1 else 's'}")
-        short.append(f"<b>Not insurable:</b> the fair price would be the full {dollars(q.coverage_usd)}"
+        short.append(f"<b>Not insurable:</b> the fee would be the full {dollars(q.coverage_usd)}"
                      if q.premium_usd >= q.coverage_usd else
-                     f"Fair price to insure {dollars(q.coverage_usd)}: <b>{usd(q.premium_usd)}</b>")
-    short += ["\"Died\" = down 99% from its peak, or almost no trading for a week."
-              + ("" if q.premium_usd >= q.coverage_usd else " It can still drop a lot without dying."),
-              "<i>Estimate only, you can't buy this.</i>"]
+                     f"If insurance existed, covering {dollars(q.coverage_usd)} would cost about <b>{usd(q.premium_usd)}</b>")
+    short.append("\"Died\" = down 99% from its peak, or almost no trading for a week."
+              + ("" if q.premium_usd >= q.coverage_usd else " It can still drop a lot without dying."))
     return with_details(short, [esc(q.explanation)])
 
 
@@ -305,16 +304,13 @@ def render_memo(m: DDMemo) -> str:
     def join(*pairs: tuple[str, str | None]) -> str:
         return " · ".join(f"{k}{esc(v)}" for k, v in pairs if v)
 
-    o, q = m.survival, m.quote
-    short = [badge(m, o, q) + f"{risk_dot(o)} {token_head(m.token)}"]
+    o = m.survival              # the insurance quote is only shown by /insure, which explains it
+    short = [badge(m, o) + f"{risk_dot(o)} {token_head(m.token)}"]
     change = fact("24h change")
     if price := fact("Price"):
         short.append(f"{esc(price)}" + (f" ({esc(change)} today)" if change else ""))
     if o and o.conditional_alive:
         short.append("Survives: " + survival_line(o))
-    if q and q.available:
-        short.append("Not insurable: too likely to die" if q.premium_usd >= q.coverage_usd else
-                     f"Insure {dollars(q.coverage_usd)} for {q.days}d: <b>{usd(q.premium_usd)}</b>")
     flags = sorted((f for f in m.facts if f.label.startswith("Red flag: ")),
                    key=lambda f: _flag_rank(f.label.removeprefix("Red flag: ")))
     short.append("")

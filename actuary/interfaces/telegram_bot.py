@@ -39,7 +39,7 @@ HELP = (
     "<b>Token Actuary</b>\nHow long will a token last? Odds from thousands of past launches.\n\n"
     "/dd WIF \u2013 full check\n"
     "/odds WIF \u2013 survival odds\n"
-    "/insure WIF 500 30 \u2013 cost to insure $500 for 30 days\n"
+    "/insure WIF 500 30 \u2013 risk as a pretend insurance fee\n"
     "/price WIF 0.12 \u2013 is this swap price fair?\n"
     "/watch <code>wallet</code> \u2013 alerts for a wallet\n"
     "/watching, /unwatch \u2013 manage wallets\n\n"
@@ -50,7 +50,7 @@ HELP = (
 COMMANDS = [
     BotCommand("dd", "Due-diligence memo for a token"),
     BotCommand("odds", "Survival odds for a token"),
-    BotCommand("insure", "Price insurance: /insure <token> <usd> [days]"),
+    BotCommand("insure", "Risk as a pretend fee: /insure <token> <usd> [days]"),
     BotCommand("price", "Check a swap quote: /price <token> <usd>"),
     BotCommand("watch", "Watch a wallet: /watch <wallet>"),
     BotCommand("unwatch", "Stop watching: /unwatch [wallet]"),
