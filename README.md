@@ -118,7 +118,7 @@ actuary/interfaces/              Telegram, MCP and Claude, all on the same tools
 scripts/                         data pulls, table fitting, pictures
 ```
 
-Built from scratch during the hackathon (December 2026) with Claude Code.
+Built from scratch during the hackathon (December 2026).
 
 Not financial advice: past tokens don't promise anything about this one. Data powered by
 [CoinGecko API](https://www.coingecko.com/en/api/). This project is not affiliated with or endorsed by CoinGecko.
