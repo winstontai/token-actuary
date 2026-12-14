@@ -167,7 +167,7 @@ class WalletReport:
 def _token_at(address: str) -> TokenRef | None:
     try:
         return dd.resolve_token(address)
-    except (dd.TokenNotFound, cg.DataUnavailable):
+    except (dd.TokenNotFound, cg.DataUnavailable, cg.CoinGeckoError):      # not known: treat it as a wallet
         return None
 
 

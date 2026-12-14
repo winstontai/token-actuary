@@ -9,6 +9,7 @@ from actuary.limits import DailyMeter
 @pytest.fixture(autouse=True)
 def _private_state(monkeypatch, tmp_path):
     monkeypatch.setattr(cg, "METER", DailyMeter(tmp_path / "cg.json"))
+    monkeypatch.setattr(api, "CACHE_DIR", tmp_path / "lists")
     monkeypatch.setenv("COINGECKO_API_KEY", "test")
 
     def offline(url, **k):
