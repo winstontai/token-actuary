@@ -1,7 +1,7 @@
 """Loads secrets from `.env`.
 
 Looks in the current repo root first, then in the MAIN checkout (so git worktrees
-created for parallel sessions find the key without copying it).
+find the key without copying it).
 """
 from __future__ import annotations
 

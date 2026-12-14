@@ -1,4 +1,4 @@
-"""Shared Claude wrapper. Owned by the main session: do not edit from a part's session.
+"""Shared Claude wrapper.
 
 Rule for every caller: Claude only phrases and explains. Every number in its output
 must come from the data you pass in; never ask it to estimate odds or prices.

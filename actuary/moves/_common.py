@@ -1,4 +1,4 @@
-"""Helpers shared by `actuary.moves` and `actuary.watcher` (both owned by the moves session).
+"""Helpers shared by `actuary.moves` and `actuary.watcher`.
 
 - `cget`: `cg.get` with a small in-process TTL cache, so a poll loop and several
   notes about the same token do not re-spend the shared 500 req/min budget.

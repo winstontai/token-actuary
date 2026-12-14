@@ -1,5 +1,4 @@
-"""Shared CoinGecko Pro API client. Owned by the main session: do not edit from a
-part's session. Add endpoint wrappers inside your own package using `get()`.
+"""Shared CoinGecko Pro API client. Endpoint wrappers live in the package that needs them, using `get()`.
 
 Key limits (checked 2026-12-13): 500 requests/min and 500k/month, SHARED by every
 process using this key. Default throttle here is 6 req/s per process, and 15,000 requests a

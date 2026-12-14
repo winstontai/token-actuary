@@ -1,4 +1,4 @@
-"""Due-diligence memo (owned by the `dd` session).
+"""Due-diligence memo.
 
 Public API (signatures are a contract; keep them):
     resolve_token(query: str, network: str | None = None) -> TokenRef

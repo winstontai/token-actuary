@@ -1,4 +1,4 @@
-"""Why-did-it-move notes (owned by the `moves` session).
+"""Why-did-it-move notes.
 
 Public API (signatures are a contract; keep them):
     detect_moves(tokens: list[TokenRef] | None = None, threshold_pct: float = 20.0) -> list[MoveEvent]
