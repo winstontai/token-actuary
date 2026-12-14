@@ -1,6 +1,6 @@
 """Claude tool-use loop for free-text questions ("should I buy X?").
 
-Claude gets the same six tools as the MCP server and may only state numbers that
+Claude gets the same seven tools as the MCP server and may only state numbers that
 came back from them. As a backstop, every number in the reply is checked against
 the tool results; untraceable figures are listed under the answer.
 """
@@ -23,7 +23,8 @@ survival statistics from thousands of historical token launches.
 How to answer:
 - Use the tools for every factual claim. For "should I buy/hold X?" call due_diligence (or \
 get_survival_odds for a quick answer). For "why did X move?" call explain_move. For a swap quote \
-call price_check. For a wallet address call check_wallet. For "what would it cost to insure" call \
+call price_check. For "what is X about?" or "is X trending?" call due_diligence and answer from lore and trend; \
+say "its maker says" when lore.by is maker or post. For "what's hot?" or "which narrative is trending?" call hot_narratives; say how many of a story's coins have already crashed. For a wallet address call check_wallet. For "what would it cost to insure" call \
 insurance_quote.
 - Every number you write (odds, prices, percentages, counts, days, dollar amounts) must appear \
 in a tool result in this conversation or in the user's message. Never estimate, round into a new \
@@ -176,7 +177,7 @@ class Agent:
         for _ in range(MAX_TOOL_ROUNDS + 1):
             response = self._create(messages)
             if response.stop_reason == "refusal":
-                return AgentReply("I can't help with that request. Try /dd, /odds or /insure with a token.", calls)
+                return AgentReply("I can't help with that request. Try /dd or /insure with a token.", calls)
             messages.append({"role": "assistant", "content": response.content})
             if response.stop_reason == "pause_turn":
                 continue

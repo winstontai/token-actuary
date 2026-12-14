@@ -8,7 +8,7 @@ Each tool exists twice:
 
 Only the public part APIs are called here: dd.resolve_token, dd.build_memo,
 survival.get_survival_odds, survival.quote_insurance, moves.detect_moves,
-moves.explain_move, watcher.get_holdings, watcher.check_wallet. The one extra
+moves.explain_move, watcher.get_holdings, watcher.check_wallet, narratives.look. The one extra
 data call is CoinGecko's onchain token price for `price_check`, made through the
 shared `cg.get` client.
 """
@@ -19,8 +19,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from .. import cg, dd, moves, survival, watcher
-from ..contracts import (DDMemo, ExitWarning, Holding, InsuranceQuote, MoveNote,
+from .. import cg, dd, moves, narratives, survival, watcher
+from ..contracts import (DDMemo, ExitWarning, Holding, InsuranceQuote, MoveNote, Narrative, NarrativeReport,
                          Source, SurvivalOdds, TokenRef, chance, survival_chance, to_dict)
 
 log = logging.getLogger(__name__)
@@ -187,6 +187,18 @@ def wallet_report(wallet: str, network: str = "solana", maybe_token: bool = True
     return WalletReport(w, n, kept, watcher.check_wallet(w, n, everything), hidden=len(everything) - len(kept))
 
 
+def narratives_now() -> NarrativeReport:
+    return narratives.look()
+
+
+def narrative_for(words: str) -> Narrative:
+    report = narratives.look()
+    if found := next((n for n in report.themes if n.id == words), None) or narratives.find(report, words[:60]):
+        return found
+    raise ToolInputError("I don't see that story among today's hot coins. Right now there is: "
+                         + (", ".join(n.name for n in report.themes[:8]) or "nothing that stands out") + ".")
+
+
 @dataclass
 class PriceVerdict:
     token: TokenRef
@@ -315,6 +327,22 @@ def price_check(query: str, quoted_price_usd: float, network: str | None = None,
     return to_dict(price_verdict(query, quoted_price_usd, network, warn_pct, block_pct))
 
 
+def _theme_dict(n: Narrative, coins: int) -> dict:
+    d = to_dict(n)
+    d["coins"] = d["coins"][:coins]
+    d["display"] = {"volume_24h": f"${n.volume_24h_usd:,.0f}", "coins_up": f"{n.coins_up} of {n.coin_count}",
+                    "coins": {c.token.symbol or c.token.address: f"{c.change_24h_pct:+,.0f}%" for c in n.coins[:coins]}}
+    return d
+
+
+def hot_narratives(theme: str | None = None) -> dict:
+    themes = [narrative_for(theme)] if theme and theme.strip() else None
+    report = narratives_now()
+    return {"themes": [_theme_dict(n, 12 if themes else 4) for n in themes or report.themes],
+            "same_name_different_coins": report.copied, "coins_looked_at": report.coins_looked_at,
+            "source": to_dict(report.source), "generated_at": report.generated_at.isoformat(), "is_stub": False}
+
+
 # --------------------------------------------------------------------------- registry
 
 _Q = ("Token: ticker (e.g. 'WIF'), CoinGecko id (e.g. 'dogwifcoin'), contract/mint address, or a "
@@ -338,7 +366,11 @@ DESCRIPTIONS: dict[str, str] = {
     "due_diligence": (
         "Full due-diligence memo for a token: holder concentration, authorities, liquidity, socials and "
         "other facts (each with a source link), plus its survival odds and a default insurance quote. "
-        "`markdown` is a ready-to-show memo. Use for 'should I buy X?', 'is X a rug?', 'tell me about X'."),
+        "`lore` says why the token was made (by = who says so: 'maker' and 'post' are unchecked claims by strangers, "
+        "'none' = no story published, null = could not be looked up). `trend` says whether it is on CoinGecko's trending "
+        "lists or traded far more in the last hour than usual; that is attention, not safety. "
+        "`markdown` is a ready-to-show memo. Use for 'should I buy X?', 'is X a rug?', 'tell me about X', 'what is X "
+        "about?', 'is X trending?'."),
     "explain_move": (
         "Explains a token's most recent big price move (1h/6h/24h window): percent change, price, the "
         "drivers found (category moves, new pools, large trades, news) with sources, and what the "
@@ -355,6 +387,14 @@ DESCRIPTIONS: dict[str, str] = {
         "probability each token dies within N days) for the biggest holdings. A holding without an entry was "
         "not checked, which is not an all-clear. Solana wallets only. Use when "
         "someone shares a wallet address or asks what they should sell."),
+    "hot_narratives": (
+        "The stories people are buying right now (Year of the Goat, quantum, Christmas, cats...), found by grouping a few "
+        "hundred hot coins across networks by what their names share. status 'new' = far more common than usual among coins "
+        "(times_usual), 'always' = always around. coin_count and coins_up are over 24 hours; `crashed` = more coins of the story "
+        "already down 90%+ today: always mention it. same_name_different_coins lists symbols several coins use, so a symbol is "
+        "not enough to buy one. Coins without real liquidity or with fake-looking trades are left out. Attention, never safety: "
+        "use get_survival_odds or due_diligence with a coin's address and network before talking about any one coin. Use for "
+        "'what's hot?', 'what's the meta?', 'which narrative is trending?', 'which quantum coins are there?'."),
     "price_check": (
         "Pre-trade sanity check for a swap quote. Compares the quoted USD price per token with CoinGecko's "
         "onchain price and returns verdict allow (within warn_pct, default 2%), warn (within block_pct, "
@@ -370,6 +410,7 @@ PARAM_DOCS: dict[str, str] = {
     "days": "Coverage period in days, 1-365 (default 30).",
     "wallet": "Wallet address: Solana base58 or EVM 0x address.",
     "wallet_network": "Network of the wallet (default 'solana').",
+    "theme": "One story, such as 'cats', 'quantum' or 'trump'. Optional; omit for all of them.",
     "quoted_price_usd": "The swap quote's effective USD price per token (amount paid in USD / tokens received).",
     "warn_pct": "Deviation in percent above which the verdict is 'warn' (default 2).",
     "block_pct": "Deviation in percent above which the verdict is 'block' (default 8).",
@@ -393,6 +434,7 @@ INPUT_SCHEMAS: dict[str, dict] = {
                         "required": ["query", "coverage_usd"]},
     "check_wallet": {"type": "object", "properties": {"wallet": _s("string", "wallet"), "network": _s("string", "wallet_network")},
                      "required": ["wallet"]},
+    "hot_narratives": {"type": "object", "properties": {"theme": _s("string", "theme")}, "required": []},
     "price_check": {"type": "object", "properties": {"query": _s("string", "query"), "quoted_price_usd": _s("number", "quoted_price_usd"),
                                                      "network": _s("string", "network"), "warn_pct": _s("number", "warn_pct"),
                                                      "block_pct": _s("number", "block_pct")},
@@ -405,6 +447,7 @@ HANDLERS: dict[str, Callable[..., dict]] = {
     "explain_move": explain_move,
     "insurance_quote": insurance_quote,
     "check_wallet": check_wallet,
+    "hot_narratives": hot_narratives,
     "price_check": price_check,
 }
 

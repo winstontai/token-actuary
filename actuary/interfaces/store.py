@@ -57,7 +57,7 @@ class SubscriptionStore:
                 raise ValueError(f"You can watch up to {MAX_WALLETS_PER_CHAT} wallets. /unwatch one first.")
             watched = {(w["wallet"], w["network"]) for c in self._data["chats"].values() for w in c["wallets"]}
             if (wallet, network) not in watched and len(watched) >= MAX_WALLETS:
-                raise ValueError("I'm watching as many wallets as I can right now. /odds and /dd still work.")
+                raise ValueError("I'm watching as many wallets as I can right now. /dd still works.")
             self._data["chats"][str(chat_id)] = chat
             chat["wallets"].append({"wallet": wallet, "network": network})
             self._save()

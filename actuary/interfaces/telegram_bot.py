@@ -1,6 +1,6 @@
 """Token Actuary Telegram bot (python-telegram-bot v21, async). Entry: `python run_bot.py`.
 
-Commands: /start /help /dd /odds /insure /price /watch /unwatch /watching. A message that is just a
+Commands: /start /help /dd /narratives /insure /price /watch /unwatch /watching. /odds is the old name of /dd. A message that is just a
 token name, an address or a link gets the /dd answer. Other questions are answered by Claude with the
 same tools as the MCP server.
 A JobQueue job scans watched wallets for exit warnings and big moves.
@@ -28,7 +28,7 @@ from telegram.ext import (Application, ApplicationBuilder, CallbackQueryHandler,
                           MessageHandler, filters)
 
 from .. import cg, llm, moves, watcher
-from ..contracts import TokenRef
+from ..contracts import Narrative, NarrativeReport, TokenRef
 from ..limits import Allowance
 from . import plain, render, tools
 from .agent import Agent
@@ -47,8 +47,8 @@ ANSWER_TIMEOUT_S = 75
 HELP = (
     "<b>Token Actuary</b>\nWhat $100 became in past tokens that looked like yours.\n\n"
     "<b>Just send me a token</b>: its name (WIF), contract address, or a link from CoinGecko, DEX Screener or pump.fun.\n\n"
-    "/dd WIF \u2013 full check\n"
-    "/odds WIF \u2013 the same, with the chance it halves or dies\n"
+    "/dd WIF \u2013 full check: what $100 became, the risk, red flags, its lore and if it's trending\n"
+    "/narratives \u2013 what people are buying today, and the story behind it\n"
     "/insure WIF 500 30 \u2013 risk as a pretend insurance fee\n"
     "/price WIF 0.12 \u2013 is this swap price fair?\n"
     "/watch <code>wallet</code> \u2013 tells you when a token you hold doubles or crashes\n"
@@ -59,8 +59,8 @@ HELP = (
 )
 
 COMMANDS = [
-    BotCommand("dd", "Due-diligence memo for a token"),
-    BotCommand("odds", "What $100 became, and the chance it halves or dies"),
+    BotCommand("dd", "Full check of a token: /dd <token>"),
+    BotCommand("narratives", "What people are buying today, and why"),
     BotCommand("insure", "Risk as a pretend fee: /insure <token> <usd> [days]"),
     BotCommand("price", "Check a swap quote: /price <token> <usd>"),
     BotCommand("watch", "Watch a wallet: /watch <wallet>"),
@@ -151,7 +151,7 @@ def guarded(fn: Handler) -> Handler:
         except (Busy, asyncio.TimeoutError):
             await send_html(update, "⏳ A lot of people are asking right now. Please try again in a minute.")
         except llm.BudgetError:
-            await send_html(update, "💤 I've used up today's budget for free questions. /dd and /odds still work.")
+            await send_html(update, "💤 I've used up today's budget for free questions. /dd still works.")
         except cg.QuotaExceeded:
             log.warning("handler %s: daily CoinGecko allowance used up", fn.__name__)
             await send_html(update, "💤 I've used up today's CoinGecko data. Questions work again after midnight UTC. "
@@ -210,13 +210,52 @@ async def _look_up(update: Update, context, query: str) -> None:
                                   f"({found.token.network}, {found.token.address}).")
 
 
+def _rows(buttons: list[tuple[str, str]], per_row: int) -> InlineKeyboardMarkup | None:
+    fits = [InlineKeyboardButton(label, callback_data=data) for label, data in buttons if len(data.encode()) <= 64]   # Telegram's limit
+    return InlineKeyboardMarkup([fits[i:i + per_row] for i in range(0, len(fits), per_row)]) if fits else None
+
+
+def _theme_buttons(r: NarrativeReport) -> InlineKeyboardMarkup | None:
+    always = [n for n in r.themes if n.status == "always"][:4]
+    return _rows([(f"{n.emoji} {n.name}", f"theme:{n.id}") for n in render.new_stories(r) + always], 2)
+
+
+def _coin_buttons(n: Narrative) -> InlineKeyboardMarkup | None:
+    return _rows([(f"🔍 {c.token.symbol or _short(c.token.address)}", f"dd:{c.token.network}:{c.token.address}")
+                  for c in n.coins[:render.LISTED_COINS]], 3)
+
+
+async def _narratives(update: Update, context, theme: str = "") -> None:
+    if theme:
+        if found := await _lookup(update, context, tools.narrative_for, theme):
+            await send_html(update, render.render_narrative(found), _coin_buttons(found))
+    elif report := await _lookup(update, context, tools.narratives_now):
+        await send_html(update, render.render_narratives(report), _theme_buttons(report))
+
+
 @guarded
-async def cmd_odds(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    args = _args(context)
-    if not args:
-        return await send_html(update, "Usage: /odds <code>&lt;token&gt; [network]</code>, e.g. /odds BONK")
-    if odds := await _lookup(update, context, tools.odds_for, " ".join(args)):
-        await send_html(update, render.render_odds(odds))
+async def cmd_narratives(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _narratives(update, context, " ".join(_args(context)))
+
+
+async def _answer_tap(update: Update) -> str:
+    """Stops the button's spinner. Returns what the button stands for."""
+    try:
+        await update.callback_query.answer()
+    except BadRequest:                                # pressed long ago: the reply still comes
+        pass
+    return (update.callback_query.data or "").partition(":")[2]
+
+
+@guarded
+async def on_theme_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _narratives(update, context, await _answer_tap(update))
+
+
+@guarded
+async def on_coin_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    network, _, address = (await _answer_tap(update)).partition(":")
+    await _look_up(update, context, f"{address} {network}")
 
 
 def _number(text: str, what: str) -> float:
@@ -345,6 +384,8 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     if plain.wants_help(question):
         return await send_html(update, HELP)
+    if plain.wants_narratives(question):
+        return await _narratives(update, context)
     agent: Agent | None = context.bot_data.get("agent")
     if token := plain.token_in(question, only=agent is not None):
         return await _look_up(update, context, token)
@@ -483,11 +524,13 @@ async def _on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
 def register(app: Application, store: SubscriptionStore, agent: Agent | None) -> None:
     app.bot_data["store"] = store
     app.bot_data["agent"] = agent
-    for name, fn in [("start", cmd_start), ("help", cmd_start), ("dd", cmd_dd), ("odds", cmd_odds),
-                     ("insure", cmd_insure), ("price", cmd_price), ("watch", cmd_watch),
+    for name, fn in [("start", cmd_start), ("help", cmd_start), ("dd", cmd_dd), ("odds", cmd_dd),
+                     ("narratives", cmd_narratives), ("narrative", cmd_narratives), ("insure", cmd_insure), ("price", cmd_price), ("watch", cmd_watch),
                      ("unwatch", cmd_unwatch), ("watching", cmd_watching)]:
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(CallbackQueryHandler(on_unwatch_button, pattern="^unwatch:"))
+    app.add_handler(CallbackQueryHandler(on_coin_button, pattern="^dd:"))
+    app.add_handler(CallbackQueryHandler(on_theme_button, pattern="^theme:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, on_text))
     app.add_error_handler(_on_error)
     if app.job_queue is not None:

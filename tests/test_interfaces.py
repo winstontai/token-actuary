@@ -262,10 +262,10 @@ def test_mcp_server_lists_and_calls_tools(parts):
             listed = await client.list_tools()
             names = {t.name for t in listed.tools}
             assert names == {"get_survival_odds", "due_diligence", "explain_move", "insurance_quote",
-                             "check_wallet", "price_check"}
+                             "check_wallet", "price_check", "hot_narratives"}
             for t in listed.tools:
                 assert t.description and len(t.description) > 80
-                assert "query" in t.input_schema["properties"] or "wallet" in t.input_schema["properties"]
+                assert {"query", "wallet", "theme"} & set(t.input_schema["properties"])
 
             ok = await client.call_tool("insurance_quote", {"query": "WIF", "coverage_usd": 500, "days": 14})
             assert not ok.is_error
@@ -319,20 +319,16 @@ def test_start_and_usage_messages(store):
     u = make_update()
     run(bot.cmd_start(u, make_context(store)))
     assert "/dd" in replies(u)[0]
-    for handler in (bot.cmd_dd, bot.cmd_odds, bot.cmd_insure, bot.cmd_price, bot.cmd_watch):
+    for handler in (bot.cmd_dd, bot.cmd_insure, bot.cmd_price, bot.cmd_watch):
         u = make_update()
         run(handler(u, make_context(store)))
         assert "Usage" in replies(u)[0]
 
 
-def test_dd_odds_insure_price_commands(parts, store):
+def test_dd_insure_price_commands(parts, store):
     u = make_update()
     run(bot.cmd_dd(u, make_context(store, ["WIF"])))
     assert "62.4%" in replies(u)[0] and render.STUB_BADGE in replies(u)[0]
-
-    u = make_update()
-    run(bot.cmd_odds(u, make_context(store, ["WIF", "solana"])))
-    assert "4,212" in replies(u)[0] and "9.0%" in replies(u)[0]
 
     u = make_update()
     run(bot.cmd_insure(u, make_context(store, ["WIF", "$1,000", "14"])))
@@ -469,9 +465,9 @@ def test_people_are_told_once_when_their_wallet_cannot_be_read():
 def test_outage_message_does_not_blame_the_token(parts, store, monkeypatch):
     def down(*a, **k):
         raise tools.cg.DataUnavailable("x")
-    monkeypatch.setattr(tools.survival, "get_survival_odds", down)
+    monkeypatch.setattr(tools.dd, "build_memo", down)
     u = make_update()
-    run(bot.cmd_odds(u, make_context(store, ["WIF"])))
+    run(bot.cmd_dd(u, make_context(store, ["WIF"])))
     assert "isn't answering" in replies(u)[0] and "%" not in replies(u)[0]
 
 

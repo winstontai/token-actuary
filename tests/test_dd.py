@@ -42,6 +42,8 @@ def replay(monkeypatch, tmp_path):
 
         def fake_get(path, params=None, retries=4):
             k = key(path, params)
+            if "trending" in path:                    # changes by the minute, tested in test_story.py
+                raise cg.CoinGeckoError(0, path, "not recorded")
             if k not in calls:
                 misses.append(k)
                 raise cg.CoinGeckoError(404, path, "not in fixture")

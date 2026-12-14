@@ -16,7 +16,7 @@ import logging
 
 from ..contracts import DDMemo, Fact, TokenRef
 from .. import cg, survival
-from . import api
+from . import api, story, trend
 from .facts import gather
 from .links import find_url, read_link
 from .memo import render
@@ -45,11 +45,19 @@ def build_memo(query: str, network: str | None = None) -> DDMemo:
         log.warning("survival failed for %s: %s: %s", token.address, type(e).__name__, e)
     api.start_counting_failures()
     snap = gather(token)
-    missing = api.failures()
+    missing = list(api.failures())                    # a missing story or trend is not a missing check
     if not snap.facts and missing:
         raise cg.DataUnavailable("CoinGecko isn't answering right now.")
+    lore = story.begin(token)
+    buzz = None
+    try:
+        buzz = trend.look(token)
+    except cg.QuotaExceeded:
+        raise
+    except Exception:
+        log.exception("trend failed for %s", token.address)
     md, how = render(snap, odds, res.alternatives, res.note, err)
     log.info("memo for %s written by %s", token.address, how)
     return DDMemo(token=token, markdown=md, facts=snap.facts + [Fact(f"Red flag: {f.label}", f.value, f.source) for f in snap.flags],
                   survival=odds, quote=quote,
-                  is_stub=False, incomplete=bool(missing))
+                  is_stub=False, incomplete=bool(missing), lore=lore(), trend=buzz)

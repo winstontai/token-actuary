@@ -17,10 +17,11 @@ It does not need the Telegram or Anthropic keys.
 | Tool | Arguments | Returns |
 |---|---|---|
 | `get_survival_odds` | `query`, `network?` | `SurvivalOdds`: status, the past tokens it is compared with, what $1 in them became and how many doubled (`money`), chance it halves (`drop_half`) and chance it survives (`conditional_alive`) over 7/30/90 days, warnings, sources, plus `display` percentages |
-| `due_diligence` | `query`, `network?` | `DDMemo`: memo markdown, facts with sources, survival odds, default insurance quote |
+| `due_diligence` | `query`, `network?` | `DDMemo`: memo markdown, facts with sources, survival odds, default insurance quote, `lore` (why it was made, and who says so) and `trend` |
 | `explain_move` | `query`, `network?`, `threshold_pct?` | `MoveNote` (+ `moved: true`), or `{moved: false}` |
 | `insurance_quote` | `query`, `coverage_usd`, `days?` (30), `network?` | `InsuranceQuote`: death probability and premium in USD |
 | `check_wallet` | `wallet`, `network?` (solana) | `{holdings: [Holding], warnings: [ExitWarning]}` |
+| `hot_narratives` | `theme?` | `{themes: [Narrative], same_name_different_coins}`: stories that hot coins share, new ones first, with how much more common than usual they are, their coins, how many are up and how many already crashed |
 | `price_check` | `query`, `quoted_price_usd`, `network?`, `warn_pct?` (2), `block_pct?` (8) | `{verdict: allow/warn/block, deviation_pct, market_price_usd, reason, sources}` |
 
 `query` is a ticker, name, CoinGecko id, contract/mint address, or a CoinGecko, GeckoTerminal or DEX Screener link. `network` is a

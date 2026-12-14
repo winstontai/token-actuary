@@ -6,7 +6,10 @@ import re
 import unicodedata
 from urllib.parse import urlsplit
 
-LINK_HOSTS = {"coingecko.com", "www.coingecko.com", "geckoterminal.com", "www.geckoterminal.com", "solscan.io"}
+# Where Claude may look up the story behind a token. A token's maker can't write there freely, so they can be linked.
+STORY_SITES = ("knowyourmeme.com", "en.wikipedia.org", "coingecko.com", "coindesk.com", "decrypt.co", "cointelegraph.com",
+               "theblock.co", "blockworks.co", "dlnews.com")
+LINK_HOSTS = {"geckoterminal.com", "www.geckoterminal.com", "solscan.io"} | {w + s for s in STORY_SITES for w in ("", "www.")}
 _PLAIN_DOMAINS = {"pump.fun", "coingecko.com", "geckoterminal.com"}      # named in our own sentences
 
 _SCHEME = re.compile(r"\b[a-z][a-z0-9+.-]{1,15}:[/\\]+", re.I)

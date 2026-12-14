@@ -24,6 +24,18 @@ def wants_help(text: str) -> bool:
     return not words or all(w in _GREETINGS or w in ("thank", "you", "there") for w in words)
 
 
+_THEMES = {"narrative", "narratives", "theme", "themes", "trending"}
+_ASKS = {"what", "whats", "what's", "what\u2019s", "which"}
+_NOW = _FILLER | _ASKS | {"are", "right", "currently", "hottest", "best", "top", "new", "list", "coins"}
+
+
+def wants_narratives(text: str) -> bool:
+    """"narratives", "what's hot?", "what's trending right now". Never when a coin is named: "is WIF trending?"."""
+    words = [w for w in (w.strip(_EDGES).lower() for w in text.split()) if w]
+    hot = _THEMES | ({"hot", "meta", "metas", "trends"} if _ASKS & set(words) else set())
+    return bool(set(words) & hot) and all(w in hot or w in _NOW for w in words)
+
+
 def token_in(text: str, only: bool = False) -> str | None:
     """The one token a message is about, or None when that isn't clear.
     `only`: the message must be nothing but the token (longer questions are for Claude)."""

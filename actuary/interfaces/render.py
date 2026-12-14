@@ -11,8 +11,9 @@ import re
 from html import escape, unescape
 
 from .. import cg, watcher
-from ..contracts import (DDMemo, ExitWarning, Holding, InsuranceQuote, MoveNote, Source,
-                         SurvivalOdds, TokenRef, chance)
+from ..contracts import (DDMemo, ExitWarning, Holding, InsuranceQuote, MoveNote, Narrative, NarrativeCoin,
+                         NarrativeReport, Source,
+                         SurvivalOdds, TokenRef, chance, now_utc)
 from ..moves._common import fmt_price, fmt_usd, short_addr
 from ..text import defang, is_trusted_link
 from .tools import PriceVerdict, WalletReport, pct, usd
@@ -379,6 +380,20 @@ def _flag_rank(label: str) -> int:
     return next((i for i, k in enumerate(_FLAG_ORDER) if label.lower().startswith(k)), len(_FLAG_ORDER))
 
 
+_TREND_ICON = {"trending": "🔥", "heating_up": "📈"}
+
+
+def story_lines(m: DDMemo) -> list[str]:
+    lines = [esc(m.trend.detail)] if m.trend and m.trend.detail else []
+    if m.lore and m.lore.by == "AI":
+        lines.append("The lore was written by AI" + (
+            " from " + ", ".join(link(s.label, s.url) for s in m.lore.sources) if m.lore.sources else " from what its maker published") + ".")
+    elif m.lore and m.lore.by != "none":
+        lines.append((f"Lore: {esc(m.lore.full)}" if m.lore.full else "Lore from")
+                     + " " + ", ".join(link(s.label, s.url) for s in m.lore.sources))
+    return lines
+
+
 @credited()
 def render_memo(m: DDMemo) -> str:
     def fact(*labels: str) -> str | None:
@@ -392,10 +407,16 @@ def render_memo(m: DDMemo) -> str:
     change = fact("24h change")
     if price := fact("Price"):
         short.append(f"{esc(price)}" + (f" ({esc(change)} today)" if change else ""))
+    if m.trend:
+        short.append(f"{_TREND_ICON.get(m.trend.status, '💤')} {esc(m.trend.text)}")
     if o and o.conditional_alive:
-        short += ["", *(money_lines(o) or odds_lines(o))]
+        short += ["", *(money_lines(o) or odds_lines(o)[:1])]
+        if o.money and (worse := o.drop_half.get(max(o.money))) is not None:
+            short.append(f"📉 {chance(worse, whole)} halved or died within {max(o.money)} days")
     elif o is None:
         short.append("Odds unavailable right now")
+    if m.lore:
+        short += ["", f"📖 <b>Lore:</b> {esc(m.lore.text)}"]
     flags = sorted((f for f in m.facts if f.label.startswith("Red flag: ")),
                    key=lambda f: _flag_rank(f.label.removeprefix("Red flag: ")))
     short.append("")
@@ -420,7 +441,7 @@ def render_memo(m: DDMemo) -> str:
              if x]
     if stats:
         short += [""] + stats
-    return with_details(short, [money_note(o) if o else "", md_to_html(m.markdown)])
+    return with_details(short, [money_note(o) if o else "", *story_lines(m), md_to_html(m.markdown)])
 
 
 @credited()
@@ -553,3 +574,66 @@ def render_price(p: PriceVerdict) -> str:
               "Price looks fair." if p.verdict == "allow" else "You would overpay." if over
               else "Suspiciously cheap: it may be an old quote or the wrong token."]
     return with_details(short, [esc(p.reason), sources_block(p.sources)])
+
+
+# --------------------------------------------------------------------------- narratives
+
+SHOWN_THEMES, SHOWN_COINS, LISTED_COINS = 5, 3, 9
+
+
+def new_stories(r: NarrativeReport) -> list[Narrative]:
+    return [n for n in r.themes if n.status == "new"][:SHOWN_THEMES]
+
+
+def _change(c: NarrativeCoin) -> str:
+    """+42%, \u221215%, and 12x instead of +1,100%. Past 1,000x it is measured from a first trade at almost nothing: "new"."""
+    p = c.change_24h_pct
+    if p >= 900:
+        return "new" if p >= 99_900 else f"{p / 100 + 1:,.0f}x"
+    p = round(p)
+    return f"+{p}%" if p > 0 else f"\u2212{-p}%" if p < 0 else "0%"
+
+
+def _coin(c: NarrativeCoin) -> str:
+    return f"{link(c.token.symbol or short_addr(c.token.address), token_page_url(c.token))} {_change(c)}"
+
+
+def _crashed(n: Narrative) -> str:
+    return f"\U0001f480 {n.crashed} more already crashed 90%" if n.crashed else ""
+
+
+@credited()
+def render_narratives(r: NarrativeReport) -> str:
+    mins = int((now_utc() - r.generated_at).total_seconds() // 60)
+    lines = ["🧭 <b>What people are buying today</b>"]
+    for n in new_stories(r):
+        lines += ["", f"{n.emoji} <b>{esc(n.name)}</b> \u00b7 {n.coin_count} coins \u00b7 {money(n.volume_24h_usd)}"]
+        if n.why:
+            lines.append(f"<i>{esc(n.why)}</i>")
+        lines.append(" \u00b7 ".join(_coin(c) for c in n.coins[:SHOWN_COINS]))
+        if n.crashed:
+            lines.append(_crashed(n))
+    if len(lines) == 1:
+        lines += ["", "No new story stands out right now."]
+    if usual := [n for n in r.themes if n.status == "always"][:4]:
+        lines += ["", "<b>Always around:</b> " + " \u00b7 ".join(f"{n.emoji} {esc(n.name)} {n.coin_count}" for n in usual)]
+    if r.copied:
+        lines += ["", "⚠️ <b>Same name, different coins:</b> " + ", ".join(f"{esc(k)} ({v})" for k, v in list(r.copied.items())[:4])
+                  + ". Check the address."]
+    when = f"Checked {mins} min ago. " if mins >= 2 else ""
+    return "\n".join(lines + ["", f"<i>{when}From {r.coins_looked_at} hot coins. Price change and money are for 24 hours.</i>"])
+
+
+@credited()
+def render_narrative(n: Narrative) -> str:
+    lines = [f"{n.emoji} <b>{esc(n.name)}</b>"]
+    if n.why:
+        lines.append(f"<i>{esc(n.why)}</i>")
+    lines += ["", f"{n.coin_count} hot coins, {n.coins_up} up today, {money(n.volume_24h_usd)} traded"]
+    lines.append(f"Names like this are {n.times_usual:,.0f}x more common than usual" if n.status == "new" else
+                 "Always around, about as common as ever")
+    if n.crashed:
+        lines.append(_crashed(n))
+    lines.append("")
+    lines += [f"\u2022 {_coin(c)} \u00b7 {money(c.volume_24h_usd)}" for c in n.coins[:LISTED_COINS]]
+    return "\n".join(lines + ["", "<i>Hot isn't safe. Tap a coin for its full check.</i>"])

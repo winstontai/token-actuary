@@ -80,9 +80,9 @@ def test_a_flood_gets_one_polite_answer_and_others_are_not_affected(parts, tmp_p
     async def go():
         flood = [user_update(1) for _ in range(50)]
         for u in flood:
-            await bot.cmd_odds(u, ctx)
+            await bot.cmd_dd(u, ctx)
         other = user_update(2)
-        await bot.cmd_odds(other, ctx)
+        await bot.cmd_dd(other, ctx)
         return [r for u in flood for r in replies(u)], replies(other)
     mine, others = asyncio.run(go())
     assert sum("✋" in r for r in mine) == 1 and len(mine) == 7        # six answers, one "slow down"
@@ -104,14 +104,14 @@ def test_slow_lookups_run_side_by_side_and_the_excess_is_told_to_wait(monkeypatc
     def slow(*a):
         time.sleep(0.5)
         raise tools.ToolInputError("done")
-    monkeypatch.setattr(tools, "odds_for", slow)
+    monkeypatch.setattr(tools, "look_up", slow)
 
     async def go():
         from concurrent.futures import ThreadPoolExecutor
         asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(bot.MAX_JOBS + 8))
         crowd = [user_update(i) for i in range(bot.MAX_JOBS + 10)]
         t0 = time.monotonic()
-        jobs = [asyncio.create_task(bot.cmd_odds(u, ctx)) for u in crowd]
+        jobs = [asyncio.create_task(bot.cmd_dd(u, ctx)) for u in crowd]
         await asyncio.sleep(0.1)
         quick = user_update(999)
         await bot.cmd_watching(quick, ctx)

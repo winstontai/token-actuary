@@ -6,6 +6,7 @@
     python ask.py price WIF 0.12             is this swap price fair?
     python ask.py insure WIF 500 30          risk as a pretend insurance fee
     python ask.py why WIF                    why did it move?
+    python ask.py narratives                 what people are buying today
     python ask.py <solana wallet>            what in this wallet is at risk
 """
 import os
@@ -30,6 +31,9 @@ def answer(words: list[str]) -> str:
     if cmd == "why" and rest:
         token, note = tools.move_for(" ".join(rest))
         return render.render_move(note) if note else f"{token.symbol} has not moved."
+    if cmd in ("narratives", "narrative"):
+        return render.render_narrative(tools.narrative_for(" ".join(rest))) if rest else \
+            render.render_narratives(tools.narratives_now())
     found = tools.look_up(" ".join(words))
     return render.render_wallet(found) if isinstance(found, tools.WalletReport) else render.render_memo(found)
 

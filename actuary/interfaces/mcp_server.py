@@ -85,6 +85,13 @@ async def check_wallet(
     return await _run(tools.check_wallet, wallet, network)
 
 
+@mcp.tool(description=tools.DESCRIPTIONS["hot_narratives"])
+async def hot_narratives(
+    theme: Annotated[str | None, Field(description=tools.PARAM_DOCS["theme"])] = None,
+) -> dict[str, Any]:
+    return await _run(tools.hot_narratives, theme)
+
+
 @mcp.tool(description=tools.DESCRIPTIONS["price_check"])
 async def price_check(
     query: Query,

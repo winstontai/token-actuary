@@ -115,6 +115,23 @@ class InsuranceQuote:
 
 
 @dataclass
+class Lore:
+    """Why a token was made. Written by strangers or summed up by Claude, so never a fact about its risk."""
+    text: str                         # a sentence or two
+    full: str                         # the longer original, "" when `text` is all of it
+    by: Literal["AI", "CoinGecko", "maker", "post", "none"]
+    sources: list[Source] = field(default_factory=list)
+
+
+@dataclass
+class Trend:
+    status: Literal["trending", "heating_up", "no"]
+    text: str                         # "Trending: #6 on Solana this hour"
+    detail: str
+    sources: list[Source] = field(default_factory=list)
+
+
+@dataclass
 class DDMemo:
     token: TokenRef
     markdown: str                     # Telegram-ready memo; every figure links to a Source
@@ -124,6 +141,43 @@ class DDMemo:
     generated_at: datetime = field(default_factory=now_utc)
     is_stub: bool = False
     incomplete: bool = False          # some data could not be loaded: "no red flags" is not an all-clear
+    lore: Lore | None = None          # None: could not be looked up
+    trend: Trend | None = None        # None: could not be looked up
+
+
+@dataclass
+class NarrativeCoin:
+    token: TokenRef
+    change_24h_pct: float
+    volume_24h_usd: float             # only pools with real liquidity and traders
+
+
+@dataclass
+class Narrative:
+    """A story several hot coins share. Coins with the same symbol count once."""
+    id: str
+    name: str                         # "Year of the Goat"
+    emoji: str
+    why: str                          # one line of background, "" when there is nothing to explain
+    status: Literal["new", "always"]  # "always": as common as ever among coins (cats, dogs, AI)
+    times_usual: float                # how much more common among hot coins than among all coins on CoinGecko
+    coin_count: int
+    coins_up: int                     # of coin_count, price up over 24 hours
+    crashed: int                      # more of them, already down 90% or more in 24 hours
+    volume_24h_usd: float
+    coins: list[NarrativeCoin]        # most traded first
+
+    def __post_init__(self) -> None:
+        self.name = token_text(self.name, 40) or self.id
+
+
+@dataclass
+class NarrativeReport:
+    themes: list[Narrative]           # new stories first, the one with most money on top
+    coins_looked_at: int
+    copied: dict[str, int]            # symbols used by several different hot coins -> how many
+    source: Source
+    generated_at: datetime = field(default_factory=now_utc)
 
 
 @dataclass

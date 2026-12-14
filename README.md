@@ -14,6 +14,8 @@ messages you when something you hold doubles, crashes or starts to go wrong.
 | ![TWO: no red flags, $100 typically became $10 in 30 days](docs/img/1-new-token.png) | ![WIF: $100 typically became $92 in 30 days](docs/img/2-ticker.png) |
 | **A wallet** | **Another agent, over MCP** |
 | ![A wallet with two risky tokens](docs/img/3-wallet.png) | ![price_check blocks a bad quote](docs/img/4-mcp.png) |
+| **What people are buying today** | |
+| ![Stories found in the hot coins, with how many already crashed](docs/img/5-narratives.png) | |
 
 The pictures are live answers drawn by [`scripts/screenshots.py`](scripts/screenshots.py). The first one is the point of
 the project: every usual check on that token passes, but of the 95 launches that looked like it, the typical one turned
@@ -23,6 +25,13 @@ $100 into $10 within a month. 17% doubled first. Only 7% were still up at the en
 
 - **Checks a token**: what $100 became in past tokens like it, how many doubled, the chance it halves or dies, red flags,
   holders, liquidity. The live figures link to their source.
+- **Tells its lore**: why the coin was made, from CoinGecko, from what its maker wrote into the token, or from the X or
+  Reddit post it was made after. Sales talk ("1000x") is left out, and a maker's words are marked as theirs.
+- **Says if it is trending**: its place on CoinGecko's trending lists, or a last hour far busier than its usual one.
+- **Shows what people are buying today and why** (`/narratives`): Year of the Goat, quantum, Christmas. It groups a few
+  hundred hot coins by what their names share, and compares that with all 20,000 coins on CoinGecko, so ten quantum coins
+  are news and ten cats are not. Fake trading is left out first (one coin showed $267M from 2 trades). It also says how many
+  coins of each story already crashed, and which names several different coins share.
 - **Watches wallets by itself** (`/watch`): looks every 10 minutes and messages you once when a holding crashes, loses its
   liquidity, gets clearly riskier, or makes a big move, with the likely reasons.
 - **Speaks up when you are winning**: when a holding doubles, it says what past ones did next. Of 254 launches that
@@ -69,8 +78,9 @@ cp .env.example .env        # put your CoinGecko key in it
 python ask.py WIF           # the full check in your terminal, no Telegram needed
 python ask.py https://dexscreener.com/solana/<pair>
 python ask.py odds BONK
+python ask.py narratives
 python ask.py <solana wallet>
-python -m pytest            # 265 tests, no keys or network needed
+python -m pytest            # 340 tests, no keys or network needed
 ```
 
 **Telegram bot:** get a token from [@BotFather](https://t.me/BotFather), put it in `.env` as `TELEGRAM_BOT_TOKEN`, then
@@ -82,8 +92,9 @@ python -m pytest            # 265 tests, no keys or network needed
 restarts, because it holds the watched wallets.
 
 **Claude is optional.** With `ANTHROPIC_API_KEY` set, the bot also answers longer questions ("why did WIF drop, and
-should I worry?") using the same tools, and every number in its reply is checked against the tool results. Spending
-stops at $1 a day by default.
+should I worry?") using the same tools, and every number in its reply is checked against the tool results. It also
+writes the lore in plain words, looking it up on a few known sites (Wikipedia, Know Your Meme, crypto news). Without a
+key you read the original text. Spending stops at $1 a day by default.
 
 ## How CoinGecko API is used
 
@@ -96,6 +107,9 @@ Without it there is no product: the odds, the checks and the alerts are all Coin
 | Past listed coins | `/coins/list` (active and `status=inactive`), `/coins/{id}/market_chart` |
 | Finding the token you mean | `/search`, `/onchain/search/pools`, `/coins/list` with platforms, `/onchain/networks` |
 | Red flags | `/onchain/networks/{n}/tokens/{t}/info`, `/top_holders`, `/pools`, `/coins/{id}`, `/coins/markets` |
+| Lore | `/coins/{id}`, `/onchain/networks/{n}/tokens/{t}/info` |
+| Is it trending | `/search/trending`, `/onchain/networks/{n}/trending_pools`, `/onchain/networks/{n}/tokens/{t}/pools` |
+| What people are buying | `/onchain/pools/megafilter` across networks (trending, busiest, biggest, rising), `/coins/list` |
 | Why did it move | `/insights`, `/coins/categories`, `/onchain/categories/{id}/pools`, `/onchain/networks/{n}/pools/{p}/trades` and `/ohlcv/hour`, `/onchain/networks/{n}/trending_pools`, `/coins/top_gainers_losers` |
 | Wallet alerts | `/onchain/networks/{n}/tokens/multi` and `/pools/multi` |
 | Swap price check | `/onchain/simple/networks/{n}/token_price/{t}`, `/simple/price` |
@@ -124,7 +138,8 @@ requests share one daily budget, and its last fifth is kept for wallet alerts, s
 ```
 ask.py, run_bot.py, run_mcp.py   terminal, Telegram, MCP
 actuary/survival/                past-token tables and odds
-actuary/dd/                      token lookup and red flags
+actuary/dd/                      token lookup, red flags, lore and trend
+actuary/narratives.py            what people are buying today
 actuary/moves/                   big moves and their likely reasons
 actuary/watcher/                 wallets and alerts
 actuary/interfaces/              Telegram, MCP and Claude, all on the same tools

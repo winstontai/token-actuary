@@ -16,7 +16,13 @@ def _private_state(monkeypatch, tmp_path):
         raise cg.CoinGeckoError(0, url, "tests run offline")
     monkeypatch.setattr(cg._session, "get", offline)
     monkeypatch.setattr(llm, "SPENT", DailyMeter(tmp_path / "usd.json"))
-    from actuary import watcher
+    from actuary import narratives, watcher
+    monkeypatch.setattr(narratives, "_last", None)
+    from actuary.dd import story
+    monkeypatch.setattr(story._x, "get", lambda url, **k: offline(url))
+    monkeypatch.setattr(story, "AI_DIR", tmp_path / "lore")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    story._plain.clear()
     monkeypatch.setattr(watcher.rpc._session, "post", offline)
     for cache in (api._live, watcher._prices, watcher._meta, watcher._balances):
         cache.clear()
