@@ -94,6 +94,34 @@ def test_cell_odds_are_never_zero_and_never_shrink_with_time():
     assert 0 < odds[7] < 0.02 and odds[90] == odds[30] and 180 not in odds       # 3 tokens prove nothing
 
 
+def test_worth_ignores_dust_trades_and_empty_pools():
+    s = series([5000, 5000, 5000, 1, 1], [1.0, 2.5, 0.4, 900.0, 900.0])
+    kept, gone = M.Worth.of(s, False), M.Worth.of(s, True)
+    assert kept.after(s, 0, 1, 1.0) == (2.5, True)
+    assert kept.after(s, 0, 4, 1.0) == (0.4, True)                  # the 900.0 is a $1 trade, not a price
+    assert gone.after(s, 0, 1, 1.0) == (2.5, True)                  # still sellable then
+    assert gone.after(s, 0, 4, 1.0) == (0.0, True)                  # the pool was pulled: worth nothing
+    assert kept.after(s, 2, 2, 0.4) == (1.0, False)                 # nobody traded: no new price
+
+
+def test_money_needs_enough_tokens_and_is_never_certain():
+    row = lambda tokens: {"tokens": tokens, "n": 40, "median": 0.3, "q3": 0.8, "up": 0, "doubled": 4}  # noqa: E731
+    m = M.cell_money({"money": {"7": row(40), "30": row(29)}})
+    assert list(m) == [7] and m[7]["typical"] == 0.3 and 0 < m[7]["up"] < 0.05
+
+
+@pytest.mark.parametrize("name", ["solana", "listed"])
+def test_committed_money_is_sane_and_holds_up_on_unseen_tokens(name):
+    t = survival.load_table(name)
+    for c in t["cells"].values():
+        for m in M.cell_money(c).values():
+            assert 0 <= m["typical"] <= m["best_quarter"] and 0 < m["doubled"] < 1 and 0 < m["up"] < 1
+    for test in t["backtest_money"].values():
+        for b in test.values():
+            assert 0.4 < b["below"] < 0.6 and abs(b["doubled_pred"] - b["doubled_seen"]) < 0.08
+    assert t["after_doubling"]["all"]["30"]["tokens"] >= M.MIN_TOKENS
+
+
 def test_at_horizon_interpolates_and_says_when_it_stretches():
     odds = {7: 0.1, 30: 0.3, 90: 0.5}
     assert M.at_horizon(odds, 30) == (0.3, False)

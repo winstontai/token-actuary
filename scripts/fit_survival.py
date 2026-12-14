@@ -42,6 +42,7 @@ class Past:
     starts: list[bool]
     first: int = 0                     # first day with a usable price in this series
     caps: dict[int, float] | None = None
+    worth: M.Worth | None = None
 
     @property
     def observed(self) -> int:
@@ -88,7 +89,8 @@ def load_launches() -> tuple[list[Past], dict[str, int]]:
         grad = M.parse_ts(lp.get("completed_at")) if lp.get("completed") else None
         first = max(0, (grad.date() - s.start).days) if grad and r["main_pool"] != r["pool"] else 0
         dead = M.dead_days(s, first or -1)              # curve phase traded in the other pool
-        out.append(Past(r["token"], s, dead, M.run_starts(dead, (fetched - s.start).days), first))
+        gone = float(r.get("reserve_usd_now") or 0) < M.EMPTY_POOL_USD
+        out.append(Past(r["token"], s, dead, M.run_starts(dead, (fetched - s.start).days), first, worth=M.Worth.of(s, gone)))
     return out, dropped
 
 
@@ -101,7 +103,8 @@ def _listed(cid: str, rows: list[list], fetched: date) -> Past | None:
     s = M.daily_series([[r[0] * 86400, None, None, None, r[1], r[2]] for r in rows], born, today=fetched)
     dead = M.dead_days(s, gaps_unknown=True)
     return Past(cid, s, dead, M.run_starts(dead, (fetched - s.start).days),
-                caps={r[0] - rows[0][0]: r[3] for r in rows if r[3] and r[3] > 0})
+                caps={r[0] - rows[0][0]: r[3] for r in rows if r[3] and r[3] > 0},
+                worth=M.Worth.of(s, gone=not any(s.close[-M.DEAD_RUN_DAYS:])))       # CoinGecko stopped pricing it
 
 
 def load_listed() -> list[Past]:
@@ -126,10 +129,27 @@ class Checkin:
     when: date
     keys: list[str]
     results: dict[int, tuple[bool, bool]]      # horizon -> (died, halved or died)
+    money: dict[int, tuple[float, bool]]       # horizon -> (worth of $1, doubled on the way)
+    after: list[tuple[int, str, dict[int, float]]]  # once doubled: (day, group, horizon -> worth of the first $1)
 
 
 def _results(t: Past, day: int, price: float) -> dict[int, tuple[bool, bool]]:
     return {h: r for h in M.HORIZONS if (r := M.outcome(t.s.close, t.starts, day, h, price))}
+
+
+def _money(t: Past, day: int, price: float, days: tuple[int, ...]) -> dict[int, tuple[float, bool]]:
+    return {h: t.worth.after(t.s, day, h, price) for h in days if day + h + M.DEAD_RUN_DAYS <= t.observed}
+
+
+def _after_doubling(t: Past, day: int, price: float, group: Callable[[int], str]) -> list[tuple[int, str, dict[int, float]]]:
+    """The first time it closed at 2x within 30 days, and what the original $1 was worth 7 and 30 days later."""
+    i = next((i for i in range(day + 1, min(day + 31, t.observed)) if t.s.close[i] and t.s.close[i] >= 2 * price
+              and t.s.vol[i] >= M.DEAD_VOLUME_USD), None)
+    if i is None:
+        return []
+    top = t.s.close[i] / price
+    return [(i, group(i), {h: t.worth.after(t.s, i, h, t.s.close[i])[0] * top for h in (7, 30)
+                           if i + h + M.DEAD_RUN_DAYS <= t.observed})]
 
 
 def _dead_on(t: Past, day: int) -> bool:
@@ -140,10 +160,11 @@ def launch_checkins(t: Past) -> Iterator[Checkin]:
     for day in M.LAUNCH_AGES:
         if day >= t.observed or day < t.first or _dead_on(t, day) or all(t.dead[:day + 1]):
             continue
-        price = next((c for c in reversed(t.s.close[max(0, day - 2):day + 1]) if c), None)
-        if price:
-            yield Checkin(t.id, t.s.start + timedelta(days=day),
-                          M.launch_keys(day, max(t.s.vol[max(0, day - 2):day + 1])), _results(t, day, price))
+        price, volume = t.s.close[day], t.s.vol[day]
+        if price and volume >= M.REAL_TRADE_USD:          # somebody could have bought it that day
+            yield Checkin(t.id, t.s.start + timedelta(days=day), M.launch_keys(day, volume), _results(t, day, price),
+                          _money(t, day, price, M.MONEY_DAYS["solana"]),
+                          _after_doubling(t, day, price, lambda i: M.launch_keys(i, 0)[0].split("|")[0]))
 
 
 def listed_checkins(t: Past) -> Iterator[Checkin]:
@@ -159,14 +180,40 @@ def listed_checkins(t: Past) -> Iterator[Checkin]:
             continue
         yield Checkin(t.id, t.s.start + timedelta(days=day),
                       M.listed_keys(t.caps.get(day), median(t.s.vol[day - 6:day + 1]), max(0.0, 1 - price / peak)),
-                      _results(t, day, price))
+                      _results(t, day, price), _money(t, day, price, M.MONEY_DAYS["listed"]),
+                      _after_doubling(t, day, price, lambda i: M.listed_keys(t.caps.get(i), 0, 0)[0].split("|")[0]))
+
+
+def count_after_doubling(checkins: list[Checkin]) -> dict[str, dict]:
+    """Per group and for "all": what happened after a token doubled. Each token counts once, with its first doubling there."""
+    seen: dict[tuple[str, int], tuple[str, dict[int, float]]] = {}
+    for c in checkins:
+        for day, group, worth in c.after:
+            seen.setdefault((c.id, day), (group, worth))
+    out = {}
+    for g in ["all"] + sorted({g for g, _ in seen.values()}):
+        rows = [(cid, w) for (cid, _), (grp, w) in sorted(seen.items()) if g in ("all", grp)]
+        out[g] = {}
+        for h in (7, 30):
+            first: dict[str, float] = {}
+            for cid, w in rows:
+                if h in w:
+                    first.setdefault(cid, w[h])
+            xs = list(first.items())
+            if xs:
+                out[g][str(h)] = {"tokens": len({cid for cid, _ in xs}), "n": len(xs), "median": round(median(x for _, x in xs), 4),
+                                  "lost_it_all": sum(x <= 1 for _, x in xs), "higher": sum(x > 2 for _, x in xs)}
+    return out
 
 
 def count_cells(checkins: list[Checkin], launch: bool) -> dict[str, dict]:
     cells: dict[str, dict] = {}
     ids: dict[tuple[str, int], set] = defaultdict(set)
+    worth: dict[tuple[str, int], list[tuple[str, float, bool]]] = defaultdict(list)
     for c in checkins:
         for key in c.keys:
+            for h, (value, doubled) in c.money.items():
+                worth[(key, h)].append((c.id, value, doubled))
             cell = cells.setdefault(key, {"label": M.cell_label(key, launch), "tokens": {}, "n": {}, "died": {}, "halved": {}})
             for h, (died, halved) in c.results.items():
                 ids[(key, h)].add(c.id)
@@ -174,6 +221,11 @@ def count_cells(checkins: list[Checkin], launch: bool) -> dict[str, dict]:
                     cell[name][str(h)] = cell[name].get(str(h), 0) + int(add)
     for (key, h), s in ids.items():
         cells[key]["tokens"][str(h)] = len(s)
+    for (key, h), rows in worth.items():
+        v = sorted(x[1] for x in rows)
+        cells[key].setdefault("money", {})[str(h)] = {
+            "tokens": len({x[0] for x in rows}), "n": len(v), "median": round(median(v), 4), "q3": round(v[int(0.75 * (len(v) - 1))], 4),
+            "up": sum(x > 1 for x in v), "doubled": sum(x[2] for x in rows)}
     return cells
 
 
@@ -214,6 +266,25 @@ def backtest(checkins: list[Checkin], launch: bool, split: Callable[[Checkin], i
             "by_halving": {f"{a:.0%}-{min(b, 1):.0%}": summary(s) for a, b in bands if len(s := [r for r in rows if a <= r[1] < b]) >= 50}}
 
 
+def backtest_money(checkins: list[Checkin], launch: bool, split: Callable[[Checkin], int | None], folds: int) -> dict:
+    """The same test for the money lines. If "typical" is right, half of the unseen tokens end below it."""
+    days = M.MONEY_DAYS["solana" if launch else "listed"]
+    rows: dict[int, list] = defaultdict(list)
+    for f in range(folds):
+        cells = count_cells([c for c in checkins if split(c) != f], launch)
+        for c in checkins:
+            if split(c) == f and (k := M.pick_cell(cells, c.keys)):
+                told = M.cell_money(cells[k])
+                for h in days:
+                    if h in c.money and h in told:
+                        rows[h].append((told[h]["typical"], c.money[h][0], told[h]["doubled"], c.money[h][1], told[h]["up"]))
+    return {str(h): {"n": len(r), "typical_pred": round(median(x[0] for x in r), 4), "typical_seen": round(median(x[1] for x in r), 4),
+                     "below": round(sum(x[1] < x[0] for x in r) / len(r), 4), "above": round(sum(x[1] > x[0] for x in r) / len(r), 4),
+                     "doubled_pred": round(sum(x[2] for x in r) / len(r), 4), "doubled_seen": round(sum(x[3] for x in r) / len(r), 4),
+                     "up_pred": round(sum(x[4] for x in r) / len(r), 4), "up_seen": round(sum(x[1] > 1 for x in r) / len(r), 4)}
+            for h, r in rows.items()}
+
+
 def main() -> None:
     rule = (f"dead = {M.DEAD_RUN_DAYS}+ days in a row with under ${M.DEAD_VOLUME_USD:,.0f} of trading, "
             f"or the price {M.RUG_DRAWDOWN:.0%}+ below its peak")
@@ -230,7 +301,9 @@ def main() -> None:
                     "launch_range": [min(t.s.start for t in launches).isoformat(), newest.isoformat()],
                     "api_source": "coingecko-api:/onchain/pools/megafilter?networks=solana"},
            "curve": curve(recent, f"Solana launches of the last {RECENT_DAYS} days", [1, 3, 7, 14, 30, 60], 60),
-           "cells": count_cells(checks, True),
+           "cells": count_cells(checks, True), "after_doubling": count_after_doubling(checks),
+           "backtest_money": {"new tokens": backtest_money(checks, True, fold, 5),
+                              "newer launches": backtest_money(checks, True, lambda c: 0 if launched[c.id] >= recent_from else None, 1)},
            "backtest": {"new tokens": backtest(checks, True, fold, 5),
                         "newer launches": backtest(checks, True, lambda c: 0 if launched[c.id] >= recent_from else None, 1)}}
 
@@ -243,7 +316,9 @@ def main() -> None:
     listed = {"meta": {"generated_at": stamp, "rule": rule, "n_tokens": len(coins), "n_checkins": len(checks),
                        "api_source": "coingecko-api:/coins/{id}/market_chart?days=max"},
               "curve": curve(coins, "random coins ever listed on CoinGecko", [7, 30, 90, 180, 365, 730, 1825], 1825),
-              "cells": count_cells(checks, False),
+              "cells": count_cells(checks, False), "after_doubling": count_after_doubling(checks),
+              "backtest_money": {"new tokens": backtest_money(checks, False, fold, 5),
+                                 "the last 12 months": backtest_money(old, False, lambda c: 0 if c.when >= cut else None, 1)},
               "backtest": {"new tokens": backtest(checks, False, fold, 5),
                            "the last 12 months": backtest(old, False, lambda c: 0 if c.when >= cut else None, 1)}}
     for name, t in (("solana", sol), ("listed", listed)):
@@ -278,6 +353,33 @@ def write_findings(sol: dict, listed: dict) -> None:
                   f"| {c['tokens']['30']:,} | {c['n']['30']:,} | "
                   + " | ".join(pc(x[n]) if n in x else "n/a" for x in (d, h) for n in (7, 30, 90)) + " |")
         w("")
+    usd = lambda x: "under $1" if 100 * x < 1 else f"${100 * x:,.0f}"  # noqa: E731
+    for title, t, days in (("Solana launches", sol, M.MONEY_DAYS["solana"]), ("Listed coins", listed, M.MONEY_DAYS["listed"])):
+        w(f"## {title}: what $100 became\n")
+        w("Typical = the middle result (median). Doubled = closed a day at 2x or more on the way. Before fees and slippage.\n")
+        w("| past tokens that looked like this | " + " | ".join(f"after {d}d" for d in days) + f" | still up after {days[-1]}d | doubled within {days[-1]}d |")
+        w("|---|" + "---|" * (len(days) + 2))
+        for k, c in sorted(t["cells"].items()):
+            if M.pick_cell(t["cells"], [k]) and (m := M.cell_money(c)):
+                end = m.get(days[-1])
+                w(f"| {c['label']}{' (any or unknown size)' if 'cap=' not in k and t is listed else ' (size unknown)' if 'cap=unknown' in k else ''} | "
+                  + " | ".join(usd(m[d]["typical"]) if d in m else "n/a" for d in days)
+                  + (f" | {pc(end['up'])} | {pc(end['doubled'])} |" if end else " | n/a | n/a |"))
+        w(f"\nAfter doubling, what the first $100 (now $200 or more) became:\n")
+        w("| group | tokens | 7 days later | 30 days later | all the profit gone after 30 days |\n|---|---|---|---|---|")
+        for g, a in t["after_doubling"].items():
+            if "30" in a and a["30"]["tokens"] >= M.MIN_TOKENS:
+                w(f"| {g} | {a['30']['tokens']:,} | {usd(a['7']['median'])} | {usd(a['30']['median'])} | {pc(a['30']['lost_it_all'] / a['30']['n'])} |")
+        w("")
+    w("## Backtest: what $100 became, predicted against what happened\n")
+    w("For tokens the tables had not seen. \"Ended lower\" should be near half: that is what typical means.\n")
+    w("| test | days | check-ins | typical, predicted | typical, seen | ended lower than predicted | doubled, predicted | doubled, seen |")
+    w("|---|---|---|---|---|---|---|---|")
+    for title, t in (("Solana launches", sol), ("Listed coins", listed)):
+        for name, b in t["backtest_money"].items():
+            for d, a in b.items():
+                w(f"| {title}: {name} | {d} | {a['n']:,} | {usd(a['typical_pred'])} | {usd(a['typical_seen'])} | {pc(a['below'])} | {pc(a['doubled_pred'])} | {pc(a['doubled_seen'])} |")
+    w("")
     w("## Backtest: predicted against what happened\n")
     w("30-day odds for tokens the model had not seen. \"New tokens\": tested on a fifth of the tokens at a time, "
       "learning from the rest. The second test learns only from the past and is judged on later data.\n")
@@ -301,6 +403,9 @@ def write_findings(sol: dict, listed: dict) -> None:
     w("- Launch volume is the main pool's, not every venue's. Wash trading looks like real volume.")
     w(f"- Dropped launches: " + ", ".join(f"{v} {k}" for k, v in sol["meta"]["dropped"].items())
       + ". Stablecoins and other pegged prices are left out of the listed check-ins.")
+    w(f"- Launches are compared on one day's volume, and only on days with at least ${M.REAL_TRADE_USD:,.0f} of trading. A launch whose "
+      f"pool is nearly empty today (under ${M.EMPTY_POOL_USD:,.0f}) counts as worth nothing after its last real trade; we can't see "
+      "the exact day the pool was emptied. A small sale into a thin pool would get less than the price shown.")
     w("- \"Halved\" uses daily closes, so a dip that recovers within the day is not counted.")
     (OUT / "FINDINGS.md").write_text("\n".join(L) + "\n", encoding="utf-8")
 

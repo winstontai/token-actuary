@@ -395,6 +395,38 @@ def test_scan_job_bundles_warnings_and_sends_each_thing_once(parts, store, monke
     assert len(ctx.bot.send_message.call_args_list) == 4 and store.outbox() == []
 
 
+def test_money_comes_first_and_chances_stay_in_the_details(parts, monkeypatch):
+    o = _odds(_token(), stub=False)
+    o.money = {1: {"typical": 0.82, "best_quarter": 1.1, "up": 0.3, "doubled": 0.04},
+               30: {"typical": 0.10, "best_quarter": 0.27, "up": 0.07, "doubled": 0.17}}
+    html = render.render_odds(o)
+    assert_valid_html(html)
+    top = html.split("Details")[0]
+    assert top.index("<b>$82</b>") < top.index("<b>$10</b>") < top.index("17% doubled") < top.index("Halves or dies")
+    assert "7% were still up after 30 days" in top and "$27 or more" in html
+    monkeypatch.setattr(tools.survival, "get_survival_odds", lambda t: o)
+    assert tools.get_survival_odds("WIF")["display"]["what_100_usd_became"] == {"after 1 days": "$82", "after 30 days": "$10"}
+
+
+def test_paper_prices_of_tokens_that_stopped_trading_get_a_warning():
+    o = _odds(_token(), stub=False)
+    o.money = {30: {"typical": 0.86, "best_quarter": 1.0, "up": 0.19, "doubled": 0.06}}
+    assert "75% died within 30 days" in render.render_odds(o)
+
+
+def test_doubled_alert_reaches_the_chat(parts, store, monkeypatch):
+    w = ExitWarning(token=_token(), wallet=WALLET, severity="exit", short="doubled", is_stub=False, prob_dead_within={},
+                    reason="what you hold was worth $100.00 when I first saw it 3d ago, and is now $205.00; of 101 past tokens "
+                           "that doubled, 79% had lost all of that profit 30 days later", sources=[Source("pool", GT)])
+    monkeypatch.setattr(bot.watcher, "scan_wallet", _scan(Alert("doubled", w, 205.0)))
+    store.add(42, WALLET)
+    ctx = make_context(store)
+    run(bot.scan_job(ctx))
+    (msg,) = [c.args[1] for c in ctx.bot.send_message.call_args_list if "doubled" in c.args[1]]
+    assert_valid_html(msg)
+    assert "now $205.00." in msg and "Of 101 past tokens" in msg and "CRASHED" not in msg
+
+
 def test_an_alert_telegram_did_not_take_is_sent_next_time(parts, store, monkeypatch, tmp_path):
     from telegram.error import Forbidden, NetworkError
     crash = ExitWarning(token=_token(), wallet=WALLET, severity="exit", reason="your $500.00 is now $0.40 (-99.9% in 10m); "

@@ -45,13 +45,13 @@ MAX_JOBS = 24              # lookups running at once, for everybody together
 ANSWER_TIMEOUT_S = 75
 
 HELP = (
-    "<b>Token Actuary</b>\nWhat happened to past tokens that looked like yours.\n\n"
+    "<b>Token Actuary</b>\nWhat $100 became in past tokens that looked like yours.\n\n"
     "<b>Just send me a token</b>: its name (WIF), contract address, or a link from CoinGecko, DEX Screener or pump.fun.\n\n"
     "/dd WIF \u2013 full check\n"
-    "/odds WIF \u2013 chance it halves or dies\n"
+    "/odds WIF \u2013 the same, with the chance it halves or dies\n"
     "/insure WIF 500 30 \u2013 risk as a pretend insurance fee\n"
     "/price WIF 0.12 \u2013 is this swap price fair?\n"
-    "/watch <code>wallet</code> \u2013 alerts for a wallet\n"
+    "/watch <code>wallet</code> \u2013 tells you when a token you hold doubles or crashes\n"
     "/watching, /unwatch \u2013 manage wallets\n\n"
     "Chance to halve or die in 30 days:\n🟢 under 10% 🟡 under 30% 🔴 more, or already crashed ⚪ unknown\n"
     "🟢 also turns 🟡 when a few wallets own most of it, or more can be minted.\n"
@@ -60,7 +60,7 @@ HELP = (
 
 COMMANDS = [
     BotCommand("dd", "Due-diligence memo for a token"),
-    BotCommand("odds", "Chance a token halves or dies"),
+    BotCommand("odds", "What $100 became, and the chance it halves or dies"),
     BotCommand("insure", "Risk as a pretend fee: /insure <token> <usd> [days]"),
     BotCommand("price", "Check a swap quote: /price <token> <usd>"),
     BotCommand("watch", "Watch a wallet: /watch <wallet>"),
@@ -265,7 +265,7 @@ async def cmd_watch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     except ValueError as exc:
         return await send_html(update, f"⚠️ {render.esc(exc)}")
     head = (f"👀 {'Watching' if added else 'Already watching'}. I look every {max(1, SCAN_SECONDS // 60)} min and "
-            "message you when something crashes, loses its liquidity or gets riskier.\n\n")
+            "message you when something doubles, crashes, loses its liquidity or gets riskier.\n\n")
     try:
         report = await _lookup(update, context, tools.wallet_report, wallet, network)
     except tools.ToolInputError:                      # a wallet that can't be checked can't be watched either
@@ -405,7 +405,8 @@ def scan_once(subs: dict[int, list[dict]], memory: dict) -> tuple[list[tuple[int
     for chat_id, ws in subs.items():
         mine = [(w["wallet"], w["network"]) for w in ws]
         alerts = [a for wn in mine if wn in scans for a in scans[wn].alerts]
-        out += [(chat_id, render.render_crash(a)) for a in alerts if a.kind != "riskier"]
+        out += [(chat_id, render.render_doubled(a) if a.kind == "doubled" else render.render_crash(a))
+                for a in alerts if a.kind != "riskier"]
         if riskier := [a for a in alerts if a.kind == "riskier"]:
             out.append((chat_id, render.render_riskier(riskier)))
         out += [(chat_id, render.render_move(n)) for n in notes if tokens[_key(n.event.token)][1] & set(mine)]

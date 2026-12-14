@@ -54,8 +54,8 @@ async def mcp_call(tool: str, args: dict) -> dict:
 
 
 def main(link: str, wallet: str) -> None:
-    shoot("1-new-token", f'<div class="q">{escape(link)}</div>' + bubble(render.render_memo(tools.look_up(link))), 460)
-    shoot("2-ticker", '<div class="q">WIF</div>' + bubble(render.render_memo(tools.look_up("WIF"))), 485)
+    shoot("1-new-token", f'<div class="q">{escape(link)}</div>' + bubble(render.render_memo(tools.look_up(link))), 505)
+    shoot("2-ticker", '<div class="q">WIF</div>' + bubble(render.render_memo(tools.look_up("WIF"))), 530)
     shoot("3-wallet", f'<div class="q">{wallet}</div>' + bubble(render.render_wallet(tools.look_up(wallet))), 320)
     args = {"query": "WIF", "quoted_price_usd": 0.2}
     got = asyncio.run(mcp_call("price_check", args))

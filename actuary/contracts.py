@@ -67,6 +67,10 @@ class SurvivalOdds:
     # conditional_alive. This is the risk most holders care about: a coin can lose 90%
     # and still count as alive.
     drop_half: dict[int, float] = field(default_factory=dict)
+    # What $1 in those past tokens was worth N days later, {7: {"typical": .32, "best_quarter": .8, "up": .13,
+    # "doubled": .13}}: the middle result, what the best quarter kept at least, the share still above the
+    # starting price then, and the share that closed a day at 2x or more on the way.
+    money: dict[int, dict[str, float]] = field(default_factory=dict)
     # "alive"      odds are given
     # "dead"       under $1,000 a day for 7+ straight days, right now
     # "collapsed"  99%+ below its peak but still trading (a past loss, not a forecast)
@@ -78,6 +82,14 @@ class SurvivalOdds:
     @property
     def collapsed(self) -> bool:
         return self.status == "collapsed"
+
+
+@dataclass
+class AfterDoubling:
+    """What past tokens did after they doubled, per $1 put in before (so $2 at that moment)."""
+    typical: dict[int, float]         # {7: .99, 30: .42}  median worth N days later
+    lost_profit: float                # share worth no more than at the start 30 days later
+    tokens: int                       # how many different past tokens that rests on
 
 
 @dataclass

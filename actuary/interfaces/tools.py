@@ -266,6 +266,9 @@ def get_survival_odds(query: str, network: str | None = None) -> dict:
     d = to_dict(o)
     d["display"] = {
         "alive_at": {f"day {k}": pct(v) for k, v in sorted(o.alive_at.items())},
+        "what_100_usd_became": {f"after {k} days": f"${100 * v['typical']:,.0f}" for k, v in sorted(o.money.items())},
+        "doubled_on_the_way": {f"within {k} days": chance(v["doubled"], pct) for k, v in sorted(o.money.items())},
+        "still_up": {f"after {k} days": chance(v["up"], pct) for k, v in sorted(o.money.items())},
         "drop_half": {f"next {k} days": chance(v, pct) for k, v in sorted(o.drop_half.items())},
         "conditional_alive": {f"next {k} days": survival_chance(v, pct) for k, v in sorted(o.conditional_alive.items())},
     }
@@ -321,9 +324,11 @@ _N = "GeckoTerminal network id such as 'solana', 'eth', 'base', 'bsc'. Optional;
 DESCRIPTIONS: dict[str, str] = {
     "get_survival_odds": (
         "What happened to past tokens that looked like this one does today (same size, trading volume and "
-        "fall from peak; or same age and volume for new launches). Check `status` first: only 'alive' comes "
+        "fall from peak; or same age and volume for new launches), in money and in odds. Check `status` first: only 'alive' comes "
         "with odds; 'dead' = almost no trading for 7+ days, 'collapsed' = already down 99%+, 'pegged' = "
-        "stablecoin-like, 'unknown' = nothing comparable. drop_half = chance the price halves or the token "
+        "stablecoin-like, 'unknown' = nothing comparable. money = what $1 in those past tokens was worth "
+        "N days later: typical (the middle result), best_quarter, up (share still above the start) and doubled (share that "
+        "reached 2x on the way). Lead with it. drop_half = chance the price halves or the token "
         "dies within 7/30/90 days (fractions 0-1); conditional_alive = chance it is still trading then. A "
         "token can survive and still lose most of its value, so quote drop_half, not only survival. "
         "cohort_label/cohort_size say which past tokens both come from. alive_at and the median describe a "

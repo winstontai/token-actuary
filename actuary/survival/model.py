@@ -14,7 +14,12 @@ Words used everywhere:
              way that day). Coins that come back later still count: the holder was stuck.
   halves in N  some daily close within N days is <= half the check-in price, or it dies.
 
-Live odds = how often past check-ins in the same cell died or halved.
+  worth after N  what $1 at the check-in price had become N days later. A token whose liquidity is gone
+               and that nobody really trades any more is worth 0 from its last real trade on: pulled pools
+               keep printing dust trades at absurd prices.
+  doubled in N  some day within N days closed at 2x the check-in price or more, on real volume.
+
+Live odds = how often past check-ins in the same cell died or halved, and their median worth.
 """
 from __future__ import annotations
 
@@ -25,6 +30,9 @@ from datetime import date, datetime, timezone
 DEAD_VOLUME_USD = 1000.0
 RUG_DRAWDOWN = 0.99
 DEAD_RUN_DAYS = 7
+REAL_TRADE_USD = 50.0      # a day with less traded is dust: its price means nothing
+EMPTY_POOL_USD = 1000.0
+MONEY_DAYS = {"solana": (1, 7, 30), "listed": (7, 30, 90)}
 
 
 
@@ -106,6 +114,26 @@ def outcome(close: list[float | None], starts: list[bool], day: int, horizon: in
     return died, died or low <= 0.5 * price
 
 
+@dataclass
+class Worth:
+    """What a series was really worth: priced days with real trading, and whether it could still be sold."""
+    days: list[int]
+    last_sale: int | None = None        # no buyer left after this day; None = it can still be sold
+
+    @classmethod
+    def of(cls, s: Daily, gone: bool) -> "Worth":
+        days = [i for i, (c, v) in enumerate(zip(s.close, s.vol)) if c and v >= REAL_TRADE_USD]
+        return cls(days, (days[-1] if days else 0) if gone else None)
+
+    def after(self, s: Daily, day: int, horizon: int, price: float) -> tuple[float, bool]:
+        """(worth of $1, doubled on the way) `horizon` days after paying `price` on `day`."""
+        seen = [i for i in self.days if day < i <= day + horizon]
+        doubled = any(s.close[i] >= 2 * price and s.vol[i] >= DEAD_VOLUME_USD for i in seen)
+        if self.last_sale is not None and self.last_sale <= day + horizon:
+            return 0.0, doubled
+        return (s.close[seen[-1]] / price if seen else 1.0), doubled
+
+
 def is_pegged(closes: list[float | None], min_days: int = 14) -> bool:
     """Price moved less than 10% over the last 90 days: a stablecoin, a fund share, or a
     pool nobody trades. Survival odds learned from free-floating tokens don't apply."""
@@ -157,7 +185,8 @@ def listed_keys(mcap: float | None, volume: float, fall: float) -> list[str]:
 
 
 def launch_keys(age_days: int, volume: float) -> list[str]:
-    """Age in days and the best day of volume among the last 3."""
+    """Age in days and one day's volume: the check-in day itself, the last 24 hours for a live token.
+    (The best of the last few days would mix in tokens that were already abandoned.)"""
     a, v = _bucket(age_days, AGE_BANDS), _bucket(volume, LAUNCH_VOL_BUCKETS)
     return [f"age={a}|vol={v}"]
 
@@ -195,6 +224,17 @@ def cell_odds(cell: dict, what: str) -> dict[int, float]:
         if cell["tokens"].get(str(h), 0) >= MIN_TOKENS:
             floor = max(floor, (cell[what][str(h)] + 1) / (cell["n"][str(h)] + 2))
             out[h] = round(floor, 4)         # never lower than at a shorter horizon
+    return out
+
+
+def cell_money(cell: dict) -> dict[int, dict[str, float]]:
+    """{7: {"typical": .59, "best_quarter": .9, "up": .17, "doubled": .13}, ...} per $1, horizons with enough tokens."""
+    out, floor = {}, 0.0
+    for h, m in sorted((cell.get("money") or {}).items(), key=lambda x: int(x[0])):
+        if m["tokens"] >= MIN_TOKENS:
+            floor = max(floor, (m["doubled"] + 1) / (m["n"] + 2))
+            out[int(h)] = {"typical": m["median"], "best_quarter": m["q3"], "up": round((m["up"] + 1) / (m["n"] + 2), 4),
+                           "doubled": round(floor, 4)}
     return out
 
 

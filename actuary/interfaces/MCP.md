@@ -16,7 +16,7 @@ It does not need the Telegram or Anthropic keys.
 
 | Tool | Arguments | Returns |
 |---|---|---|
-| `get_survival_odds` | `query`, `network?` | `SurvivalOdds`: status, the past tokens it is compared with, chance it halves (`drop_half`) and chance it survives (`conditional_alive`) over 7/30/90 days, warnings, sources, plus `display` percentages |
+| `get_survival_odds` | `query`, `network?` | `SurvivalOdds`: status, the past tokens it is compared with, what $1 in them became and how many doubled (`money`), chance it halves (`drop_half`) and chance it survives (`conditional_alive`) over 7/30/90 days, warnings, sources, plus `display` percentages |
 | `due_diligence` | `query`, `network?` | `DDMemo`: memo markdown, facts with sources, survival odds, default insurance quote |
 | `explain_move` | `query`, `network?`, `threshold_pct?` | `MoveNote` (+ `moved: true`), or `{moved: false}` |
 | `insurance_quote` | `query`, `coverage_usd`, `days?` (30), `network?` | `InsuranceQuote`: death probability and premium in USD |

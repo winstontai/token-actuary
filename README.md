@@ -3,27 +3,30 @@
 **Rug checkers tell you what a token looks like. Token Actuary tells you what happened to the last few hundred that looked the same.**
 
 A Telegram agent for people who buy long-tail Solana tokens. Send it a ticker, a contract address or a link. It finds
-past tokens of the same size, age and trading volume in CoinGecko's history, dead ones included, and answers with what
-became of them: *"Halves or dies within 30 days: 94%"*. Then it watches your wallet and messages you when something you
-hold starts to go wrong.
+past tokens of the same size, age and trading volume in CoinGecko's history, dead ones included, and answers in money:
+*"$100 in past tokens like this typically became $32 after 7 days and $10 after 30."* Then it watches your wallet and
+messages you when something you hold doubles, crashes or starts to go wrong.
 
 **Try it: [@frenlyscoutbot](https://t.me/frenlyscoutbot)** on Telegram. Send `WIF`, or paste a DEX Screener link.
 
 | A launch with no red flags | An established coin |
 |---|---|
-| ![TWO: no red flags, 94% halve or die in 30 days](docs/img/1-new-token.png) | ![WIF: 8% halve or die in 30 days](docs/img/2-ticker.png) |
+| ![TWO: no red flags, $100 typically became $10 in 30 days](docs/img/1-new-token.png) | ![WIF: $100 typically became $92 in 30 days](docs/img/2-ticker.png) |
 | **A wallet** | **Another agent, over MCP** |
 | ![A wallet with two risky tokens](docs/img/3-wallet.png) | ![price_check blocks a bad quote](docs/img/4-mcp.png) |
 
 The pictures are live answers drawn by [`scripts/screenshots.py`](scripts/screenshots.py). The first one is the point of
-the project: every usual check on that token passes, and 94% of the 387 launches that looked like it still lost half
-their value or died within a month.
+the project: every usual check on that token passes, but of the 95 launches that looked like it, the typical one turned
+$100 into $10 within a month. 17% doubled first. Only 7% were still up at the end.
 
 ## What it does
 
-- **Checks a token**: chance it halves or dies in 7, 30 and 90 days, red flags, holders, liquidity. Every figure links to its source.
+- **Checks a token**: what $100 became in past tokens like it, how many doubled, the chance it halves or dies, red flags,
+  holders, liquidity. The live figures link to their source.
 - **Watches wallets by itself** (`/watch`): looks every 10 minutes and messages you once when a holding crashes, loses its
   liquidity, gets clearly riskier, or makes a big move, with the likely reasons.
+- **Speaks up when you are winning**: when a holding doubles, it says what past ones did next. Of 254 launches that
+  doubled, 68% had lost all of that profit 30 days later.
 - **Checks a swap price** (`/price WIF 0.12`) against CoinGecko's onchain price: allow, warn or block.
 - **Puts the risk in dollars** (`/insure WIF 500 30`): what covering $500 would cost if such insurance existed. Nothing is sold.
 - **Serves other agents**: the same tools over MCP, so a trading agent can ask before it buys. See [MCP.md](actuary/interfaces/MCP.md).
@@ -33,17 +36,27 @@ their value or died within a month.
 They are counts, not guesses by an AI. The tables come from **8,105 Solana launches** and **6,705 coins drawn at random
 from CoinGecko's active and delisted coins**. "Dies" means a week with almost no trading, or 99% below its peak.
 
-Tested on tokens the tables had not seen, 30 days ahead:
+Tested on tokens the tables had not seen, 30 days ahead. First the money ("typical" is the middle result, before fees):
+
+| | check-ins | $100 typically became, predicted | what happened | doubled, predicted | what happened |
+|---|---|---|---|---|---|
+| Solana launches, unseen tokens | 5,039 | $53 | $59 | 13.4% | 13.0% |
+| Solana launches, learning only from older launches | 2,454 | $56 | $57 | 13.9% | 12.8% |
+| Listed coins, unseen tokens | 73,018 | $89 | $90 | 8.4% | 8.3% |
+| Listed coins, learning only from the past, judged on the last 12 months | 11,295 | $91 | $92 | 8.6% | 5.4% |
+
+Then the risk:
 
 | | check-ins | halved or died, predicted | what happened |
 |---|---|---|---|
-| Solana launches, unseen tokens | 16,542 | 98.0% | 98.1% |
-| Solana launches, learning only from older launches | 5,317 | 98.9% | 96.8% |
+| Solana launches, unseen tokens | 5,039 | 94.0% | 94.4% |
+| Solana launches, learning only from older launches | 2,454 | 97.2% | 93.5% |
 | Listed coins, unseen tokens | 73,018 | 39.2% | 39.0% |
 | Listed coins, learning only from the past, judged on the last 12 months | 11,295 | 48.8% | 45.5% |
 
-The averages hide misses: in the last test, coins given a 60-80% chance did so 64% of the time, not 72%. All tables,
-misses and limits are in [FINDINGS.md](actuary/survival/FINDINGS.md). When fewer than 30 comparable tokens exist, the bot
+The averages hide misses: in the last test, coins given a 60-80% chance of halving did so 64% of the time, not 72%, and
+fewer coins doubled than the past suggested. A launch whose liquidity is gone counts as $0 after its last real trade,
+because its last price is one nobody could sell at. All tables, misses and limits are in [FINDINGS.md](actuary/survival/FINDINGS.md). When fewer than 30 comparable tokens exist, the bot
 says it doesn't know instead of giving a number.
 
 ## Run it
@@ -57,7 +70,7 @@ python ask.py WIF           # the full check in your terminal, no Telegram neede
 python ask.py https://dexscreener.com/solana/<pair>
 python ask.py odds BONK
 python ask.py <solana wallet>
-python -m pytest            # 253 tests, no keys or network needed
+python -m pytest            # 265 tests, no keys or network needed
 ```
 
 **Telegram bot:** get a token from [@BotFather](https://t.me/BotFather), put it in `.env` as `TELEGRAM_BOT_TOKEN`, then

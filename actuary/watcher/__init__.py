@@ -21,6 +21,8 @@ Background scan, per wallet and token (state in data/watcher/memory.json):
     is gone and so is the liquidity. Checked against the token's pools first, so a gap or a
     bad tick in the price feed stays silent. Says so again only if it halves once more.
   - DRAINED alert when liquidity halves within a day
+  - DOUBLED alert when the price is 2x what it was at the first scan (again at 4x, 8x...), seen twice
+    in a row and confirmed by the pools. Says what past tokens did after doubling.
   - RISKIER alert when a holding's level gets worse than anything already reported. The full
     check costs about 5 requests, so it runs every RECHECK hours, or at once after a fall of
     25%+ in price or liquidity. What /watch already showed is not repeated.
@@ -28,6 +30,7 @@ Background scan, per wallet and token (state in data/watcher/memory.json):
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from dataclasses import dataclass, field
@@ -359,7 +362,7 @@ def check_wallet(wallet: str, network: str = "solana", holdings: list[Holding] |
 
 @dataclass
 class Alert:
-    kind: str                 # "crash" | "drained" | "riskier"
+    kind: str                 # "crash" | "drained" | "doubled" | "riskier"
     warning: ExitWarning      # reason/short already say what happened
     value_usd: float | None = None
 
@@ -436,7 +439,8 @@ def scan_wallet(wallet: str, network: str, memory: dict, now: datetime | None = 
             rec["new"] = True
         rec.update(symbol=t.symbol, name=t.name, coingecko_id=t.coingecko_id, seen=now.isoformat())
         try:
-            alert = _crash(wallet, h, rec, now) or _drained(wallet, h, rec, reserves.get(a), now)
+            alert = (_crash(wallet, h, rec, now) or _drained(wallet, h, rec, reserves.get(a), now)
+                     or _doubled(wallet, h, rec, now))
             if not alert and a in checkable:
                 alert = _riskier(wallet, h, rec, now, first_scan)
         except Exception as e:
@@ -514,6 +518,33 @@ def _drained(wallet: str, h: Holding, rec: dict, liquidity: float | None, now: d
     return Alert("drained", _warn(wallet, h.token, reason, reason), h.value_usd)
 
 
+def _doubled(wallet: str, h: Holding, rec: dict, now: datetime) -> Alert | None:
+    if h.value_usd is None or not h.amount:
+        return None
+    price = h.value_usd / h.amount
+    base = rec.setdefault("base", {"price": price, "at": now.isoformat()})      # what it cost when watching began
+    steady, rec["base_last"] = min(rec.get("base_last", 0.0), price), price     # one odd reading is not a doubling
+    if not base["price"] or is_dust(h):
+        return None
+    times = int(math.log2(max(steady / base["price"], 1.0)) + 1e-9)
+    if times <= rec.get("doublings", 0):
+        return None
+    pools = _pools(h.token, ttl=0)                    # an emptied pool can show any price at all
+    pool_price = num(max(pools, key=_reserve)["attributes"].get("base_token_price_usd")) if pools else None
+    if sum(map(_reserve, pools)) < EXIT_LIQ_USD or pool_price is None or pool_price < 0.8 * price:
+        return None
+    then = survival.after_doubling(h.token)
+    rec.update(doublings=times, doubled_at=now.isoformat())
+    ratio = price / base["price"]
+    short = "doubled" if times == 1 else f"is up {ratio:.0f}x"
+    reason = (f"what you hold was worth {_money(base['price'] * h.amount)} when I first saw it "
+              f"{fmt_age(max(hours_since(_t(base['at']), now), 1 / 60))} ago, and is now {_money(h.value_usd)}")
+    if then and 30 in then.typical:
+        reason += (f"; of {then.tokens:,} past tokens that doubled, {chance(then.lost_profit, fmt_pct_prob)} had lost all of "
+                   f"that profit 30 days later. Typically $100 that had become $200 was worth ${100 * then.typical[30]:,.0f} by then")
+    return Alert("doubled", _warn(wallet, h.token, reason, short), h.value_usd)
+
+
 def _riskier(wallet: str, h: Holding, rec: dict, now: datetime, first_scan: bool) -> Alert | None:
     price = h.value_usd / h.amount
     checked = rec.get("checked")
@@ -539,7 +570,7 @@ def _riskier(wallet: str, h: Holding, rec: dict, now: datetime, first_scan: bool
 
 def big_moves(memory: dict, wallets: list[tuple[str, str]], events: list, now: datetime | None = None) -> list:
     """The detected moves worth a message: one per token and direction a day, unless it has since
-    grown by half again, and none right after a crash alert (which already said it)."""
+    grown by half again, and none right after a crash or doubled alert (which already said it)."""
     now = now or datetime.now(timezone.utc)
     said: dict = memory.setdefault("moves", {})
     for k in [k for k, r in said.items() if now - _t(r["at"]) > HIGH_WINDOW]:
@@ -548,7 +579,8 @@ def big_moves(memory: dict, wallets: list[tuple[str, str]], events: list, now: d
     for e in events:
         a, up = e.token.address, e.pct_change > 0
         recs = [memory.get(f"{n}:{w}", {}).get(a, {}) for w, n in wallets]
-        if not up and any("crashed_at" in r and now - _t(r["crashed_at"]) <= HIGH_WINDOW for r in recs):
+        told = "doubled_at" if up else "crashed_at"
+        if any(told in r and now - _t(r[told]) <= HIGH_WINDOW for r in recs):
             continue
         prev = said.get(f"{a}:{'up' if up else 'down'}")
         if prev and abs(e.pct_change) < 1.5 * prev["size"]:

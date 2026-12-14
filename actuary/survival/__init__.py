@@ -3,11 +3,12 @@
 Public API (signatures are a contract; keep them):
     get_survival_odds(token: TokenRef) -> SurvivalOdds
     quote_insurance(token: TokenRef, coverage_usd: float, days: int = 30) -> InsuranceQuote
+    after_doubling(token: TokenRef) -> AfterDoubling | None
 
 A live token is described by what it looks like today and compared with past tokens that
 looked the same (cells in tables/*.json, counted by scripts/fit_survival.py):
   listed on CoinGecko for 30+ days   market cap, daily volume, fall from peak
-  younger or unlisted                age and daily volume, against past Solana launches
+  younger or unlisted                age and the last day's volume, against past Solana launches
 The definitions of "dead" and "halves" are in model.py, the backtest is in FINDINGS.md.
 
 Both raise cg.DataUnavailable when CoinGecko can't be reached: an outage must never look
@@ -22,7 +23,7 @@ from pathlib import Path
 from statistics import median
 
 from .. import cg
-from ..contracts import InsuranceQuote, Source, SurvivalOdds, TokenRef
+from ..contracts import AfterDoubling, InsuranceQuote, Source, SurvivalOdds, TokenRef
 from ..limits import TTLCache
 from . import model as M
 
@@ -131,7 +132,7 @@ def _describe(token: TokenRef, d: dict) -> dict:
         flags.append("NO ODDS: CoinGecko has no price history for this token")
         return out
 
-    cap = _last((d["chart"] or {}).get("market_caps"))
+    out["cap"] = cap = _last((d["chart"] or {}).get("market_caps"))
     reserve = _float(d["token"].get("total_reserve_in_usd"))
     use_listed = bool(listed and len(listed.close) > LISTED_MIN_DAYS)
     big = age > ESTABLISHED_DAYS or (cap or 0) >= ESTABLISHED_CAP or (reserve or 0) >= ESTABLISHED_RESERVE
@@ -177,7 +178,9 @@ def _describe(token: TokenRef, d: dict) -> dict:
         flags.append(f"LOW CONFIDENCE: established token ({why}) without enough CoinGecko history to compare it "
                      "with; new-launch odds would not apply, so no odds are given")
     else:
-        volume = max(series.vol[-3:], default=0.0)
+        # the last 24 hours in the main pool, like the past launches; today's candle alone is only part of a day
+        volume = _float(((d["pools"][0]["attributes"].get("volume_usd") or {}) if d["pools"] else {}).get("h24"))
+        volume = max(series.vol[-2:], default=0.0) if volume is None else volume
         if reserve is not None and volume > MAX_TURNOVER * max(reserve, 1.0):
             flags.append(f"volume looks fake: ${volume:,.0f} traded in a day against only ${reserve:,.0f} of "
                          f"liquidity, so the odds assume ${MAX_TURNOVER * reserve:,.0f}")
@@ -235,12 +238,26 @@ def _odds(token: TokenRef) -> tuple[SurvivalOdds, dict]:
         age_days=round(c["age"], 1),
         conditional_alive={h: round(1 - p, 4) for h, p in c["died"].items() if h in SHOW_HORIZONS} if cell else {},
         drop_half={h: p for h, p in c["halved"].items() if h in SHOW_HORIZONS} if cell else {},
+        money=M.cell_money(cell) if cell else {},
         hazard_flags=flags, sources=c["sources"], is_stub=False,
         curve_label=curve["label"], curve_size=curve["n"], status=c["status"]), c
 
 
 def get_survival_odds(token: TokenRef) -> SurvivalOdds:
     return _odds(token)[0]
+
+
+def after_doubling(token: TokenRef) -> AfterDoubling | None:
+    """What happened to past tokens once they had doubled, or None when this token can't be compared."""
+    odds, c = _odds(token)
+    if not c["table"]:
+        return None
+    groups = load_table(c["table"])["after_doubling"]
+    key = (M.launch_keys(max(1, int(c["age"])), 0) if c["table"] == "solana" else M.listed_keys(c["cap"], 0, 0))[0].split("|")[0]
+    g = next((groups[k] for k in (key, "all") if groups.get(k, {}).get("30", {}).get("tokens", 0) >= M.MIN_TOKENS), None)
+    if not g:
+        return None
+    return AfterDoubling({int(h): x["median"] for h, x in g.items()}, round(g["30"]["lost_it_all"] / g["30"]["n"], 4), g["30"]["tokens"])
 
 
 def quote_insurance(token: TokenRef, coverage_usd: float, days: int = 30) -> InsuranceQuote:

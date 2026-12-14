@@ -27,6 +27,9 @@ def survival_block(snap: Snapshot, odds: SurvivalOdds | None, error: str | None 
         def row(d: dict) -> str:
             return ", ".join(f"{chance(p, share)} within {h} days" for h, p in sorted(d.items()))
         lines.append(f"*Odds ({sym}):* compared with {odds.cohort_size:,} past tokens that looked like it ({esc(odds.cohort_label)}).")
+        if odds.money:
+            lines.append("- $100 typically became: " + ", ".join(
+                f"${100 * m['typical']:,.0f} after {d} day{'' if d == 1 else 's'}" for d, m in sorted(odds.money.items())))
         if odds.drop_half:
             lines.append(f"- price halves, or it dies: {row(odds.drop_half)}")
         lines.append(f"- it dies: {row({h: 1 - p for h, p in odds.conditional_alive.items()})} " + (src_link(src) if src else ""))

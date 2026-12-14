@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from actuary import cg, survival, watcher
-from actuary.contracts import Holding, Source, SurvivalOdds, TokenRef
+from actuary.contracts import AfterDoubling, Holding, Source, SurvivalOdds, TokenRef
 from actuary.moves import _common
 from actuary.watcher import rpc
 
@@ -195,6 +195,7 @@ class Market:
         monkeypatch.setattr(watcher, "_reserves", lambda mints, net: {m: self.liquidity for m in mints})
         monkeypatch.setattr(watcher, "_pools", self._pools)
         monkeypatch.setattr(watcher, "check_holding", self._check)
+        monkeypatch.setattr(survival, "after_doubling", lambda t: AfterDoubling({7: 0.99, 30: 0.42}, 0.79, 101))
 
     def _holdings(self, wallet, network, ttl=60):
         value = None if self.price is None else self.price * self.amount
@@ -313,6 +314,47 @@ def test_a_fall_triggers_a_fresh_check_before_the_six_hours(market):
     assert market.checks == 1
     market.scan(20, price=35.0)
     assert market.checks == 2
+
+
+def test_doubling_is_said_once_after_two_readings(market):
+    market.scan(0), market.scan(60)
+    assert market.scan(120, price=100.0) == []                                     # one reading proves nothing
+    ((kind, w),) = market.scan(130)
+    assert kind == "doubled" and w.short == "doubled"
+    assert "$5,000 when I first saw it 2h" in w.reason and "now $10,000" in w.reason
+    assert "101 past tokens that doubled, 79% had lost all" in w.reason and "worth $42" in w.reason
+    assert market.scan(140) == [] and market.scan(150, price=90.0) == [] and market.scan(160, price=110.0) == []
+    assert market.scan(170) == []                                                  # back over 2x is not news
+    market.scan(180, price=210.0)
+    assert market.scan(190)[0][1].short == "is up 4x"
+
+
+def test_slow_doubling_over_weeks_counts(market):
+    out = [x for i in range(20) if (x := market.scan(i * 1440, price=50 * 1.05 ** i))]
+    assert [k for ((k, _),) in out] == ["doubled"]
+
+
+def test_a_doubling_the_pools_do_not_back_is_not_reported(market):
+    market.scan(0), market.scan(10, price=500.0, pool_price=50.0)
+    assert market.scan(20) == []                                                   # the price feed is wrong
+    market.scan(30, pool_price=None, pool_liquidity=100.0)
+    assert market.scan(40) == []                                                   # nothing left in the pool to sell into
+
+
+def test_buying_more_is_not_a_doubling_and_an_outage_only_delays_it(market, monkeypatch):
+    market.scan(0), market.scan(10, amount=900.0)
+    assert market.scan(20) == []
+    market.scan(30, price=120.0, pools_down=True)
+    assert market.scan(40) == []
+    assert market.scan(50, pools_down=False)[0][0] == "doubled"
+
+
+def test_a_doubling_silences_the_big_move_message(market):
+    from actuary.contracts import MoveEvent
+    market.scan(0), market.scan(10, price=110.0)
+    assert market.scan(20)[0][0] == "doubled"
+    ev = MoveEvent(token=TokenRef("solana", "RUGmint"), pct_change=120.0, window="1h", price_usd=1.0)
+    assert not watcher.big_moves(market.memory, [("W", "solana")], [ev], T0 + timedelta(minutes=20))
 
 
 def test_big_moves_are_said_once_a_day_and_not_after_a_crash(market):

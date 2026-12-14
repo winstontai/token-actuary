@@ -284,12 +284,41 @@ def age(days: float) -> str:
     return "under 2 hours" if days * 24 < 2 else f"{days * 24:.0f} hours" if days < 2 else f"{days:.0f} days" if days < 365 else f"{days / 365.25:.1f} years"
 
 
+def hundred(x: float) -> str:
+    """What $100 became, from the worth of $1."""
+    return "under $1" if x < 0.01 else f"${100 * x:,.0f}"
+
+
+def money_lines(o: SurvivalOdds) -> list[str]:
+    """The headline: money people can picture, not only chances."""
+    if not o.money:
+        return []
+    last = max(o.money)
+    end = o.money[last]
+    lines = ["💵 <b>$100 in past tokens like this typically became:</b>",
+             " · ".join(f"{d} day{'' if d == 1 else 's'} <b>{hundred(m['typical'])}</b>" for d, m in sorted(o.money.items())),
+             f"🎯 {chance(end['doubled'], whole)} doubled on the way, {chance(end['up'], whole)} were still up after {last} days"]
+    dies = 1 - o.conditional_alive.get(30, 1.0)
+    if dies >= 0.5 and o.money.get(30, end)["typical"] >= 0.5:
+        lines.append(f"⚠️ But {chance(dies, whole)} died within 30 days. With almost nobody trading, you may not get that price")
+    return lines
+
+
 # --------------------------------------------------------------------------- objects
+
+def money_note(o: SurvivalOdds) -> str:
+    if not o.money:
+        return ""
+    last = max(o.money)
+    return (f"\"Typically\" = half did better, half worse. The best quarter still had {hundred(o.money[last]['best_quarter'])} or more "
+            f"after {last} days. Before fees; a token that can't be sold any more counts as $0.")
+
 
 def _odds_details(o: SurvivalOdds) -> list[str]:
     lines = []
     if o.conditional_alive:
         lines += [f"Based on {o.cohort_size:,} past tokens that looked like this: {esc(o.cohort_label)}.",
+                  money_note(o),
                   "\"Dies\" = a week with almost no trading, or down 99% from its peak."]
     if o.alive_at:
         lines.append(f"For scale, {esc(o.curve_label or o.cohort_label)} still trading: "
@@ -302,7 +331,7 @@ def _odds_details(o: SurvivalOdds) -> list[str]:
 def render_odds(o: SurvivalOdds) -> str:
     short = [badge(o) + f"{risk_dot(o)} {token_head(o.token)}"]
     if o.conditional_alive:
-        short += odds_lines(o)
+        short += [*money_lines(o), "", *odds_lines(o)]
     short.append(f"Age: {age(o.age_days)}")
     short += short_flags(o.hazard_flags)[:3]
     return with_details(short, _odds_details(o) + [sources_block(o.sources)])
@@ -364,7 +393,7 @@ def render_memo(m: DDMemo) -> str:
     if price := fact("Price"):
         short.append(f"{esc(price)}" + (f" ({esc(change)} today)" if change else ""))
     if o and o.conditional_alive:
-        short += odds_lines(o)
+        short += ["", *(money_lines(o) or odds_lines(o))]
     elif o is None:
         short.append("Odds unavailable right now")
     flags = sorted((f for f in m.facts if f.label.startswith("Red flag: ")),
@@ -391,7 +420,7 @@ def render_memo(m: DDMemo) -> str:
              if x]
     if stats:
         short += [""] + stats
-    return with_details(short, [md_to_html(m.markdown)])
+    return with_details(short, [money_note(o) if o else "", md_to_html(m.markdown)])
 
 
 @credited()
@@ -433,6 +462,17 @@ def render_crash(a) -> str:
     up = lambda x: esc(x[:1].upper() + x[1:])  # noqa: E731
     return "\n".join(x for x in [
         badge(w) + f"{icon} {token_name(w.token)} <b>{word}</b>", up(what) + ".", up(left) + "." if left else "",
+        f"<i>Wallet {esc(short_addr(w.wallet))}</i>"] if x)
+
+
+@credited()
+def render_doubled(a) -> str:
+    """watcher.Alert of kind "doubled": what it is worth now, then what past ones did next."""
+    w = a.warning
+    now, _, past = w.reason.partition("; ")
+    return "\n".join(x for x in [
+        badge(w) + f"🎯 {token_name(w.token)} <b>{esc(w.short)}</b>", esc(now[:1].upper() + now[1:]) + ".",
+        ("\n" + esc(past[:1].upper() + past[1:]) + ".") if past else "",
         f"<i>Wallet {esc(short_addr(w.wallet))}</i>"] if x)
 
 
