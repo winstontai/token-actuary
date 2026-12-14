@@ -216,7 +216,7 @@ def volume_facts(ctx: Context) -> list[Fact]:
     if base <= 0:
         return []
     ratio = recent / base
-    return [Fact(f"Volume spike ({ctx.event.window})",
+    return [Fact(f"Volume{" spike" if ratio >= 1.5 else ""} ({ctx.event.window})",
                  f"{fmt_usd(recent)} vs {fmt_usd(base)} average per {ctx.event.window} over prior "
                  f"{fmt_age(len(prior))} ({ratio:.1f}x)", ctx.top_source)]
 

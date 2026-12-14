@@ -6,6 +6,7 @@ shown next to a Source link; objects with is_stub=True get a "demo data" badge.
 """
 from __future__ import annotations
 
+import functools
 import re
 from html import escape, unescape
 
@@ -18,6 +19,19 @@ from .tools import PriceVerdict, WalletReport, pct, usd
 
 TELEGRAM_LIMIT = 4096
 STUB_BADGE = "🧪 <i>demo data</i>"
+CREDIT = '<i>Powered by <a href="https://www.coingecko.com/en/api/">CoinGecko API</a></i>'
+CREDIT_WALLET = CREDIT.replace("</i>", " · balances from Solana</i>")
+
+
+def credited(line: str = CREDIT):
+    """CoinGecko asks for its name next to the data, so every answer that shows its data ends with it."""
+    def wrap(fn):
+        @functools.wraps(fn)
+        def rendered(*args) -> str:
+            html = fn(*args)
+            return html + ("" if html.endswith("</blockquote>") else "\n") + line
+        return rendered
+    return wrap
 
 
 def esc(text) -> str:
@@ -170,7 +184,7 @@ def details(lines: list[str], room: int = MAX_VISIBLE) -> str:
 
 def with_details(short: list[str], more: list[str]) -> str:
     head = "\n".join(short)
-    return head + details(more, MAX_VISIBLE - visible_len(head))
+    return head + details(more, MAX_VISIBLE - 60 - visible_len(head))          # 60: room for the credit line
 
 
 def money(x: float | None) -> str:
@@ -284,6 +298,7 @@ def _odds_details(o: SurvivalOdds) -> list[str]:
     return lines
 
 
+@credited()
 def render_odds(o: SurvivalOdds) -> str:
     short = [badge(o) + f"{risk_dot(o)} {token_head(o.token)}"]
     if o.conditional_alive:
@@ -309,6 +324,7 @@ def out_of(p: float) -> str:
     return f"about {p * 1000:.0f} in 1,000" if p < 0.02 else f"about {p * 100:.0f} in 100"
 
 
+@credited()
 def render_quote(q: InsuranceQuote) -> str:
     if not q.available:   # never show the placeholder $0 premium / 0% as if they were odds
         return "\n".join([badge(q) + f"🛡 {token_head(q.token)}", f"<b>No quote.</b> {esc(q.refusal)}"])
@@ -334,6 +350,7 @@ def _flag_rank(label: str) -> int:
     return next((i for i, k in enumerate(_FLAG_ORDER) if label.lower().startswith(k)), len(_FLAG_ORDER))
 
 
+@credited()
 def render_memo(m: DDMemo) -> str:
     def fact(*labels: str) -> str | None:
         return next((f.value for lab in labels for f in m.facts if f.label.startswith(lab)), None)
@@ -377,6 +394,7 @@ def render_memo(m: DDMemo) -> str:
     return with_details(short, [md_to_html(m.markdown)])
 
 
+@credited()
 def render_move(n: MoveNote) -> str:
     e = n.event
     short = [badge(n) + f"{'📈' if e.pct_change >= 0 else '📉'} {token_name(e.token)} "
@@ -406,6 +424,7 @@ def render_warning(w: ExitWarning) -> str:
          sources_block(w.sources)])
 
 
+@credited()
 def render_crash(a) -> str:
     """watcher.Alert of kind "crash" or "drained"."""
     w = a.warning
@@ -417,6 +436,7 @@ def render_crash(a) -> str:
         f"<i>Wallet {esc(short_addr(w.wallet))}</i>"] if x)
 
 
+@credited()
 def render_riskier(alerts: list) -> str:
     """One message for every holding that got riskier in this scan."""
     short = [badge(*(a.warning for a in alerts))
@@ -444,6 +464,7 @@ def _row(items: list[Holding], limit: int = 8) -> str:
     return text + (f" · +{len(items) - limit} more" if len(items) > limit else "")
 
 
+@credited(CREDIT_WALLET)
 def render_wallet(r: WalletReport) -> str:
     by = {w.token.address: w for w in r.warnings}
     total = sum(h.value_usd or 0 for h in r.holdings)
@@ -481,6 +502,7 @@ def render_wallet(r: WalletReport) -> str:
 _VERDICT_ICON = {"allow": "✅", "warn": "⚠️", "block": "⛔"}
 
 
+@credited()
 def render_price(p: PriceVerdict) -> str:
     short = [badge(p) + f"{_VERDICT_ICON.get(p.verdict, '⚠️')} <b>{esc(p.verdict.upper())}</b> · {token_name(p.token)}"]
     if p.market_price_usd is None:

@@ -39,5 +39,6 @@ def require(name: str) -> str:
 
 
 COINGECKO_API_KEY = os.environ.get("COINGECKO_API_KEY", "").strip()
-DATA_DIR = REPO_ROOT / "data"          # gitignored; raw pulls and caches
-DATA_DIR.mkdir(exist_ok=True)
+# Caches, usage counters and subscriptions (gitignored). On a server, point this at a disk that survives restarts.
+DATA_DIR = Path(os.environ.get("ACTUARY_DATA_DIR", "").strip() or REPO_ROOT / "data")
+DATA_DIR.mkdir(parents=True, exist_ok=True)

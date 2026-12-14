@@ -22,12 +22,14 @@ log = logging.getLogger(__name__)
 
 INSTRUCTIONS = (
     "Token Actuary prices the risk of long-tail crypto tokens with survival statistics from thousands "
-    "of historical launches (e.g. 'of 4,212 similar Solana launches, 9% were alive at 90 days'). "
+    "of historical launches (e.g. 'of 171 past coins that looked like this one, 8% halved or died within 30 days'). "
     "Tokens can be given as a ticker, CoinGecko id or contract address. Call price_check before "
     "executing a swap; call get_survival_odds or due_diligence before recommending a buy. "
     "Results with is_stub=true are demo data from a part that is not live yet. Quote numbers only "
-    "from tool results and keep their source links."
+    "from tool results, keep their source links, and show the `attribution` line next to them."
 )
+
+ATTRIBUTION = "Powered by [CoinGecko API](https://www.coingecko.com/en/api/)"
 
 mcp = MCPServer("token-actuary", instructions=INSTRUCTIONS)
 
@@ -38,7 +40,7 @@ Network = Annotated[str | None, Field(description=tools.PARAM_DOCS["network"])]
 async def _run(fn, *args) -> dict[str, Any]:
     # Part APIs are synchronous and do network I/O: keep the event loop free.
     try:
-        return await anyio.to_thread.run_sync(fn, *args)
+        return {**await anyio.to_thread.run_sync(fn, *args), "attribution": ATTRIBUTION}
     except tools.ToolInputError as exc:
         raise ToolError(str(exc)) from exc   # shown to the calling agent so it can fix its arguments
     except (cg.DataUnavailable, cg.CoinGeckoError) as exc:

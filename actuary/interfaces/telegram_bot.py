@@ -361,6 +361,8 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if reply.unverified:
         html += ("\n\n<i>⚠️ Could not trace these figures to tool data, treat them as unverified: "
                  + render.esc(", ".join(reply.unverified)) + "</i>")
+    if reply.tool_calls:                              # otherwise no market data was used
+        html += "\n\n" + render.CREDIT
     await send_html(update, html)
 
 

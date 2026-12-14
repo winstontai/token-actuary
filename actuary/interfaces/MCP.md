@@ -23,7 +23,7 @@ It does not need the Telegram or Anthropic keys.
 | `check_wallet` | `wallet`, `network?` (solana) | `{holdings: [Holding], warnings: [ExitWarning]}` |
 | `price_check` | `query`, `quoted_price_usd`, `network?`, `warn_pct?` (2), `block_pct?` (8) | `{verdict: allow/warn/block, deviation_pct, market_price_usd, reason, sources}` |
 
-`query` is a ticker, CoinGecko id or contract/mint address. `network` is a
+`query` is a ticker, name, CoinGecko id, contract/mint address, or a CoinGecko, GeckoTerminal or DEX Screener link. `network` is a
 GeckoTerminal network id (`solana`, `eth`, `base`, ...). Every result is
 `contracts.to_dict` JSON with `is_stub: true` while that part still serves demo data.
 
@@ -36,8 +36,8 @@ Add to `%APPDATA%\Claude\claude_desktop_config.json` (Windows) or
 {
   "mcpServers": {
     "token-actuary": {
-      "command": "C:\\Users\\you\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
-      "args": ["C:\\Users\\you\\OneDrive\\Desktop\\Vibecodes\\Coingecko\\run_mcp.py"]
+      "command": "python",
+      "args": ["/full/path/to/token-actuary/run_mcp.py"]
     }
   }
 }
@@ -46,7 +46,7 @@ Add to `%APPDATA%\Claude\claude_desktop_config.json` (Windows) or
 ## Claude Code
 
 ```powershell
-claude mcp add token-actuary -- python C:\Users\you\OneDrive\Desktop\Vibecodes\Coingecko\run_mcp.py
+claude mcp add token-actuary -- python /full/path/to/token-actuary/run_mcp.py
 ```
 
 or in a project's `.mcp.json`:
@@ -56,11 +56,13 @@ or in a project's `.mcp.json`:
   "mcpServers": {
     "token-actuary": {
       "command": "python",
-      "args": ["C:\\Users\\you\\OneDrive\\Desktop\\Vibecodes\\Coingecko\\run_mcp.py"]
+      "args": ["/full/path/to/token-actuary/run_mcp.py"]
     }
   }
 }
 ```
+
+On Windows write the path with double backslashes. If `python` isn't found, use its full path.
 
 Then ask, for example: "Use token-actuary to check whether a quote of $0.0021 per
 BONK is sane, and what its 90-day survival odds are."
