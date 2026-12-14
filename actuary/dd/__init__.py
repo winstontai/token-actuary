@@ -2,8 +2,10 @@
 
 Public API (signatures are a contract; keep them):
     resolve_token(query: str, network: str | None = None) -> TokenRef
-        query = ticker, CoinGecko id, or contract address
+        query = ticker, name, CoinGecko id, contract or pool address, or a pasted link
     build_memo(query: str, network: str | None = None) -> DDMemo
+
+    find_url(text) -> str | None, read_link(url) -> Link | None   (nothing is opened)
 
 `resolve_token` raises `TokenNotFound` (a LookupError) when nothing matches.
 `DDMemo.markdown` is Telegram legacy Markdown (parse_mode="Markdown"), survival line first.
@@ -16,10 +18,11 @@ from ..contracts import DDMemo, Fact, TokenRef
 from .. import cg, survival
 from . import api
 from .facts import gather
+from .links import find_url, read_link
 from .memo import render
 from .resolve import TokenNotFound, resolve as _resolve
 
-__all__ = ["resolve_token", "build_memo", "TokenNotFound"]
+__all__ = ["resolve_token", "build_memo", "TokenNotFound", "find_url", "read_link"]
 log = logging.getLogger(__name__)
 
 

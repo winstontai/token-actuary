@@ -53,8 +53,8 @@ def usd(x: float | None) -> str:
 def _clean_query(query: str) -> str:
     q = (query or "").strip()
     if not q:
-        raise ToolInputError("query is empty: pass a ticker, CoinGecko id or contract address.")
-    if len(q) > 120:
+        raise ToolInputError("query is empty: pass a ticker, CoinGecko id, contract address or link.")
+    if len(q) > (500 if "/" in q else 120):            # links can be long
         raise ToolInputError("query is too long.")
     return q
 
@@ -78,11 +78,25 @@ def clean_wallet(wallet: str) -> str:
     return w
 
 
+def _not_found(query: str, exc: Exception) -> str:
+    return str(exc) if dd.find_url(query) else f"{exc} Check the spelling, or paste its contract address or a link to it."
+
+
 def resolve(query: str, network: str | None = None) -> TokenRef:
     try:
         return dd.resolve_token(_clean_query(query), _clean_network(network))
     except dd.TokenNotFound as exc:
-        raise ToolInputError(str(exc)) from exc
+        raise ToolInputError(_not_found(query, exc)) from exc
+
+
+_SOLANA_RE = re.compile(r"[1-9A-HJ-NP-Za-km-z]{32,44}")
+
+
+def wallet_in(text: str) -> str:
+    """The address in "solscan.io/account/<wallet>", or the text itself."""
+    url = dd.find_url(text)
+    link = dd.read_link(url) if url else None
+    return link.value if link and link.kind == "address" else text
 
 
 # --------------------------------------------------------------------------- core (dataclasses)
@@ -95,7 +109,23 @@ def memo_for(query: str, network: str | None = None) -> DDMemo:
     try:
         return dd.build_memo(_clean_query(query), _clean_network(network))
     except dd.TokenNotFound as exc:
-        raise ToolInputError(str(exc)) from exc
+        raise ToolInputError(_not_found(query, exc)) from exc
+
+
+def look_up(query: str) -> DDMemo | WalletReport:
+    """For a message that is only a name, an address or a link: the token, or else the wallet."""
+    try:
+        return memo_for(query)
+    except ToolInputError as exc:
+        if not isinstance(exc.__cause__, dd.TokenNotFound):
+            raise
+        address = wallet_in(query.strip())
+        if not _SOLANA_RE.fullmatch(address):
+            raise
+    report = wallet_report(address, maybe_token=False)
+    if not report.holdings and not report.hidden:
+        raise ToolInputError("I found no token at that address, and no tokens in it if it's a wallet.")
+    return report
 
 
 def quote_for(query: str, coverage_usd: float, days: int = 30, network: str | None = None) -> InsuranceQuote:
@@ -134,11 +164,21 @@ class WalletReport:
         return any(w.is_stub for w in self.warnings)
 
 
-def wallet_report(wallet: str, network: str = "solana") -> WalletReport:
+def _token_at(address: str) -> TokenRef | None:
+    try:
+        return dd.resolve_token(address)
+    except (dd.TokenNotFound, cg.DataUnavailable):
+        return None
+
+
+def wallet_report(wallet: str, network: str = "solana", maybe_token: bool = True) -> WalletReport:
     w = clean_wallet(wallet)
     n = _clean_network(network) or "solana"
     if n != "solana":
         raise ToolInputError("only Solana wallets can be checked for now.")
+    # Asked every time: people send coins to a token's own address by mistake, so it can look like a wallet.
+    if maybe_token and (token := _token_at(w)):
+        raise ToolInputError(f"That's a token ({token.symbol or 'no name'}), not a wallet. Use /dd for a token.")
     try:
         everything = watcher.get_holdings(w, n)
     except watcher.WalletTooBig as exc:
@@ -274,7 +314,8 @@ def price_check(query: str, quoted_price_usd: float, network: str | None = None,
 
 # --------------------------------------------------------------------------- registry
 
-_Q = "Token: ticker (e.g. 'WIF'), CoinGecko id (e.g. 'dogwifcoin') or contract/mint address."
+_Q = ("Token: ticker (e.g. 'WIF'), CoinGecko id (e.g. 'dogwifcoin'), contract/mint address, or a "
+      "CoinGecko, GeckoTerminal, DEX Screener or pump.fun link.")
 _N = "GeckoTerminal network id such as 'solana', 'eth', 'base', 'bsc'. Optional; omit to auto-detect."
 
 DESCRIPTIONS: dict[str, str] = {

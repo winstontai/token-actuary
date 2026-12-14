@@ -87,7 +87,11 @@ def _explain(event):
 def parts(monkeypatch):
     """Replace every part API (and the CoinGecko client) with offline fakes."""
     calls = {"cg": []}
-    monkeypatch.setattr(tools.dd, "resolve_token", _token)
+    def resolve(query, network=None):
+        if query == WALLET:
+            raise tools.dd.TokenNotFound("No token at that address.")
+        return _token(query, network)
+    monkeypatch.setattr(tools.dd, "resolve_token", resolve)
     monkeypatch.setattr(tools.dd, "build_memo", _memo)
     monkeypatch.setattr(tools.survival, "get_survival_odds", _odds)
     monkeypatch.setattr(tools.survival, "quote_insurance", _quote)
@@ -369,7 +373,7 @@ def test_watch_unwatch_and_persistence(parts, store, tmp_path):
     assert WALLET in replies(u)[0]
 
     u = make_update()
-    run(bot.cmd_unwatch(u, make_context(store)))
+    run(bot.cmd_unwatch(u, make_context(store, [WALLET])))
     assert "Stopped watching" in replies(u)[0] and store.all() == {}
 
 
@@ -440,9 +444,9 @@ def test_outage_message_does_not_blame_the_token(parts, store, monkeypatch):
 
 
 def test_free_text_without_agent(store):
-    u = make_update("should I buy WIF?")
+    u = make_update("tell me a story about dragons and knights")
     run(bot.on_text(u, make_context(store, agent=None)))
-    assert "ANTHROPIC_API_KEY" in replies(u)[0]
+    assert "Send me just its name" in replies(u)[0]
 
 
 def test_free_text_routes_through_agent(store):
@@ -602,6 +606,7 @@ def test_odds_without_a_cohort_show_no_chances():
 
 
 def test_small_holdings_are_ignored_in_report_and_scan(monkeypatch):
+    monkeypatch.setattr(tools, "_token_at", lambda address: None)
     def h(addr, value):
         return Holding(token=TokenRef(network="solana", address=addr, symbol=addr), amount=1.0, value_usd=value)
     held = [h("BIG", 10.0), h("SMALL", 9.99), h("UNPRICED", None)]

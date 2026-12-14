@@ -1,7 +1,8 @@
 """Token Actuary Telegram bot (python-telegram-bot v21, async). Entry: `python run_bot.py`.
 
-Commands: /start /help /dd /odds /insure /price /watch /unwatch /watching, plus
-free-text questions answered by Claude with the same tools as the MCP server.
+Commands: /start /help /dd /odds /insure /price /watch /unwatch /watching. A message that is just a
+token name, an address or a link gets the /dd answer. Other questions are answered by Claude with the
+same tools as the MCP server.
 A JobQueue job scans watched wallets for exit warnings and big moves.
 
 All part APIs are synchronous and do network I/O, so every call goes through `_work`, which runs
@@ -20,16 +21,16 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Awaitable, Callable
 
-from telegram import BotCommand, LinkPreviewOptions, Update
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Update
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest, Forbidden, InvalidToken
-from telegram.ext import (Application, ApplicationBuilder, CommandHandler, ContextTypes,
+from telegram.ext import (Application, ApplicationBuilder, CallbackQueryHandler, CommandHandler, ContextTypes,
                           MessageHandler, filters)
 
 from .. import cg, llm, moves, watcher
 from ..contracts import TokenRef
 from ..limits import Allowance
-from . import render, tools
+from . import plain, render, tools
 from .agent import Agent
 from .store import SubscriptionStore
 
@@ -45,6 +46,7 @@ ANSWER_TIMEOUT_S = 75
 
 HELP = (
     "<b>Token Actuary</b>\nWhat happened to past tokens that looked like yours.\n\n"
+    "<b>Just send me a token</b>: its name (WIF), contract address, or a link from CoinGecko, DEX Screener or pump.fun.\n\n"
     "/dd WIF \u2013 full check\n"
     "/odds WIF \u2013 chance it halves or dies\n"
     "/insure WIF 500 30 \u2013 risk as a pretend insurance fee\n"
@@ -53,7 +55,7 @@ HELP = (
     "/watching, /unwatch \u2013 manage wallets\n\n"
     "Chance to halve or die in 30 days:\n🟢 under 10% 🟡 under 30% 🔴 more, or already crashed ⚪ unknown\n"
     "🟢 also turns 🟡 when a few wallets own most of it, or more can be minted.\n"
-    "<i>Use a ticker or a contract address. Not financial advice.</i>"
+    "<i>Not financial advice.</i>"
 )
 
 COMMANDS = [
@@ -62,7 +64,7 @@ COMMANDS = [
     BotCommand("insure", "Risk as a pretend fee: /insure <token> <usd> [days]"),
     BotCommand("price", "Check a swap quote: /price <token> <usd>"),
     BotCommand("watch", "Watch a wallet: /watch <wallet>"),
-    BotCommand("unwatch", "Stop watching: /unwatch [wallet]"),
+    BotCommand("unwatch", "Stop watching a wallet"),
     BotCommand("watching", "List watched wallets"),
     BotCommand("help", "How to use the bot"),
 ]
@@ -70,10 +72,10 @@ COMMANDS = [
 
 # --------------------------------------------------------------------------- plumbing
 
-async def send_html(update: Update, html: str) -> None:
+async def send_html(update: Update, html: str, buttons: InlineKeyboardMarkup | None = None) -> None:
     for part in render.chunk(html):
         await update.effective_message.reply_text(part, parse_mode=ParseMode.HTML,
-                                                  link_preview_options=NO_PREVIEW)
+                                                  link_preview_options=NO_PREVIEW, reply_markup=buttons)
 
 
 async def _typing(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -194,8 +196,18 @@ async def cmd_dd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     args = _args(context)
     if not args:
         return await send_html(update, "Usage: /dd <code>&lt;token&gt; [network]</code>, e.g. /dd WIF")
-    if memo := await _lookup(update, context, tools.memo_for, args[0], args[1] if len(args) > 1 else None):
-        await send_html(update, render.render_memo(memo))
+    await _look_up(update, context, " ".join(args))
+
+
+async def _look_up(update: Update, context, query: str) -> None:
+    found = await _lookup(update, context, tools.look_up, query)
+    if isinstance(found, tools.WalletReport):
+        await send_html(update, render.render_wallet(found)
+                        + f"\n\nTo get alerts for this wallet, send:\n<code>/watch {render.esc(found.wallet)}</code>")
+    elif found:
+        await send_html(update, render.render_memo(found))
+        _remember(context, query, f"I showed the full check of {found.token.symbol or 'the token'} "
+                                  f"({found.token.network}, {found.token.address}).")
 
 
 @guarded
@@ -203,7 +215,7 @@ async def cmd_odds(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     args = _args(context)
     if not args:
         return await send_html(update, "Usage: /odds <code>&lt;token&gt; [network]</code>, e.g. /odds BONK")
-    if odds := await _lookup(update, context, tools.odds_for, args[0], args[1] if len(args) > 1 else None):
+    if odds := await _lookup(update, context, tools.odds_for, " ".join(args)):
         await send_html(update, render.render_odds(odds))
 
 
@@ -243,7 +255,7 @@ async def cmd_watch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     args = _args(context)
     if not args:
         return await send_html(update, "Usage: /watch <code>&lt;wallet&gt; [network]</code> (default network: solana)")
-    wallet = tools.clean_wallet(args[0])
+    wallet = tools.clean_wallet(tools.wallet_in(args[0]))
     network = (args[1] if len(args) > 1 else "solana").lower()
     if wallet.startswith("0x") or network not in ("solana", "sol"):
         return await send_html(update, "I can only watch Solana wallets for now.")
@@ -268,11 +280,44 @@ async def cmd_watch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 @guarded
 async def cmd_unwatch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    args = _args(context)
-    removed = _store(context).remove(update.effective_chat.id, args[0] if args else None)
-    if not removed:
-        return await send_html(update, "Nothing to remove. /watching lists your wallets.")
-    await send_html(update, "Stopped watching " + ", ".join(f"<code>{render.esc(w)}</code>" for w in removed))
+    args, store, chat = _args(context), _store(context), update.effective_chat.id
+    mine = [w["wallet"] for w in store.wallets(chat)]
+    if not mine:
+        return await send_html(update, "You aren't watching any wallets.")
+    if not args or args[0].lower() == "all":          # never remove several wallets without asking
+        rows = [[InlineKeyboardButton(f"Stop {_short(w)}", callback_data=f"unwatch:{w}")] for w in mine]
+        if len(mine) > 1:
+            rows.append([InlineKeyboardButton(f"Stop all {len(mine)}", callback_data="unwatch:all")])
+        rows.append([InlineKeyboardButton("Keep watching", callback_data="unwatch:none")])
+        return await send_html(update, "Which wallet should I stop watching?" if len(mine) > 1 else
+                               f"Stop watching <code>{render.esc(mine[0])}</code>?", InlineKeyboardMarkup(rows))
+    wallet = tools.wallet_in(args[0])
+    if not store.remove(chat, wallet):
+        return await send_html(update, "You aren't watching that wallet. /unwatch on its own lets you pick one.")
+    await send_html(update, f"Stopped watching <code>{render.esc(wallet)}</code>")
+
+
+def _short(wallet: str) -> str:
+    return f"{wallet[:4]}\u2026{wallet[-4:]}"
+
+
+async def on_unwatch_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query, chat = update.callback_query, update.effective_chat
+    choice = (query.data or "").partition(":")[2]
+    store = _store(context)
+    if choice == "none" or chat is None:
+        text = "OK, nothing changed."
+    elif removed := store.remove(chat.id, None if choice == "all" else choice):
+        text = "Stopped watching " + ", ".join(f"<code>{render.esc(w)}</code>" for w in removed)
+    else:                                             # pressed twice, or an old message
+        text = "You weren't watching that any more."
+    if chat is not None and choice != "none" and (left := len(store.wallets(chat.id))):
+        text += f"\nStill watching {left}. /watching lists {'it' if left == 1 else 'them'}."
+    try:
+        await query.answer()
+        await query.edit_message_text(text, parse_mode=ParseMode.HTML)     # this also takes the buttons away
+    except (BadRequest, TypeError):                   # too old to edit, or pressed twice
+        log.info("could not update the unwatch message")
 
 
 @guarded
@@ -286,22 +331,32 @@ async def cmd_watching(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 # --------------------------------------------------------------------------- free text
 
+def _remember(context, question: str, answer: str) -> None:
+    """So that "is it safe?" after "WIF" is understood."""
+    history: list[dict] = context.chat_data.setdefault("history", [])
+    history += [{"role": "user", "content": question[:1000]}, {"role": "assistant", "content": answer}]
+    del history[:-2 * HISTORY_TURNS]
+
+
 @guarded
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     question = (update.effective_message.text or "").strip()
     if not question:
         return
+    if plain.wants_help(question):
+        return await send_html(update, HELP)
     agent: Agent | None = context.bot_data.get("agent")
+    if token := plain.token_in(question, only=agent is not None):
+        return await _look_up(update, context, token)
     if agent is None:
-        return await send_html(update, "Free-text questions need ANTHROPIC_API_KEY on the server. "
-                                       "Meanwhile try /dd, /odds or /insure.")
+        return await send_html(update, "I didn't catch which token you mean. Send me just its name, like <code>WIF</code>, "
+                                       "its contract address or a link to it. /help shows what else I can do.")
     if not await _allowed(update, context, _limits(context).question, "questions"):
         return
     await _typing(update, context)
     history: list[dict] = context.chat_data.setdefault("history", [])
     reply = await _work(context, agent.answer, question[:1000], list(history))
-    history += [{"role": "user", "content": question[:1000]}, {"role": "assistant", "content": reply.text}]
-    del history[:-2 * HISTORY_TURNS]
+    _remember(context, question, reply.text)
     html = (render.STUB_BADGE + "\n" if reply.is_stub else "") + render.md_to_html(reply.text)
     if reply.unverified:
         html += ("\n\n<i>⚠️ Could not trace these figures to tool data, treat them as unverified: "
@@ -429,6 +484,7 @@ def register(app: Application, store: SubscriptionStore, agent: Agent | None) ->
                      ("insure", cmd_insure), ("price", cmd_price), ("watch", cmd_watch),
                      ("unwatch", cmd_unwatch), ("watching", cmd_watching)]:
         app.add_handler(CommandHandler(name, fn))
+    app.add_handler(CallbackQueryHandler(on_unwatch_button, pattern="^unwatch:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, on_text))
     app.add_error_handler(_on_error)
     if app.job_queue is not None:
@@ -455,7 +511,7 @@ def main(token: str) -> None:
     log.info("Token Actuary bot starting (free text: %s, scan every %ss)",
              "on" if app.bot_data.get("agent") else "off (no ANTHROPIC_API_KEY)", SCAN_SECONDS)
     try:
-        app.run_polling(allowed_updates=[Update.MESSAGE])
+        app.run_polling(allowed_updates=[Update.MESSAGE, Update.CALLBACK_QUERY])
     except InvalidToken:
         # PTB's own message repeats the token: print our own instead.
         raise SystemExit("Telegram rejected TELEGRAM_BOT_TOKEN. Check the value from @BotFather in .env.") from None
