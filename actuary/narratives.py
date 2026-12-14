@@ -37,26 +37,26 @@ NEW_DAYS, RUNNING = 14, 20.0
 
 # (id, emoji, name, what its coins are called, why it is a story)
 STORIES: list[tuple[str, str, str, str, str]] = [
-    ("goat-year", "🐐", "Year of the Goat", r"羊|丁未|sheep|\bgoat", "2027 is the Chinese Year of the Goat (or Sheep)"),
+    ("goat-year", "🐐", "Year of the Goat", r"羊|丁未|sheep|year of the (?:goat|ram)|\b(?:lunar|zodiac) goat|\bgoat ?(?:year|2027)", "2027 is the Chinese Year of the Goat (or Sheep)"),
     ("christmas", "🎄", "Christmas", r"xmas|christmas|santa(?!nder)|rudolph|reindeer|grinch|snowman|rizzmas|圣诞", ""),
     ("quantum", "⚛️", "Quantum", r"quantum|量子|\bqubit", "The worry that quantum computers could one day crack crypto"),
     ("reserves", "🏛️", "Official-sounding funds", r"\breserve\b|federal|trust fund|treasury|\boil (?:exchange|fund)|sovereign wealth",
      "Named like a government or a big fund. Anyone can pick such a name"),
-    ("claude", "🦀", "Claude jokes", r"claud|clawd|\bclaw", "Named after Anthropic's AI"),
+    ("claude", "🦀", "Claude and OpenClaw", r"claud(?!i)|clawd|(?<!white )\bclaw", "Named after AI assistants"),
     ("philosophers", "🧠", "Philosopher animals", r"nietzsch|schopenhau|kierkegaard|socrat|stoic|nihilis|existential", "Animals named after philosophers"),
     ("dung-beetle", "🪲", "Dung beetle", r"屎壳郎|粪|scarab|dung beetle", "\u5c4e\u58f3\u90ce is Chinese for dung beetle"),
     ("ordinals", "📜", "Bitcoin inscriptions and runes", r"\bordi|\brunes?x?\b|inscri|\bsats|satoshi|sathood", "Bitcoin crazes of 2023 and 2024, as new coins"),
     ("movies-games", "🎬", "Movies and games", r"\bgta\b|marvel|avengers|doomsday|roblox|minecraft|pokemon|pok\u00e9mon|fortnite", ""),
     ("moon-animals", "🌙", "Moon", r"\bmoon", ""),
-    ("cats", "🐱", "Cats", r"\bcat(?!al|eg|ch|er|h|io)|cat(?:s|coin|wif\w*)?\b|猫|喵|meow|kitt(?:y|en)|\bneko\b|lolcat|mihao", ""),
-    ("dogs", "🐶", "Dogs", r"\bdog|doge?\b|\binu\b|shib|puppy|kennel|狗|\bwif\b", ""),
+    ("cats", "🐱", "Cats", r"\bcat(?!al|ast|eg|ch|er|ex|fish|h|io|tle)|(?<!\bdu)(?<!\bmus)cat(?:s|coin|wif\w*)?\b|猫|喵|meow|kitt(?:y|en)|\bneko\b|lolcat|mihao", ""),
+    ("dogs", "🐶", "Dogs", r"(?<!under )\bdog(?!ma)|(?<!under)(?<!under )doge?\b|\binu\b|shib|puppy|kennel|狗|\bwif\b", ""),
     ("frogs", "🐸", "Pepe and frogs", r"pepe|pepi|\bfrog|\btoad|蛙", ""),
-    ("monkeys", "🐒", "Monkeys", r"monke|\bape\b|\bapes\b|chimp|gorilla|macaque|猴|パンチ|\bpunch\b", ""),
+    ("monkeys", "🐒", "Monkeys", r"monke|\bape\b|\bapes\b|chimp|gorilla|macaque|猴|パンチ", ""),
     ("birds", "🐦", "Birds and penguins", r"penguin|\bbirds?\b|\bduck|\bowl\b|pigeon|鸟|鸡", ""),
     ("ai", "🤖", "AI", r"\bai\b|\w[a-z]AI\b|\bagents?\b|\bgpt|gpt\b|\bllm\b|\bagi\b|openai|artificial|neural|prompt|agenc\b", ""),
     ("bitcoin", "🟠", "Bitcoin", r"bitcoin|比特", ""),
-    ("trump", "🇺🇸", "Trump and US politics", r"trump|\bmaga\b|\bmelania|\bbiden|\bvance\b|republican|democrat|white house", ""),
-    ("elon", "🚀", "Elon Musk and space", r"\belon\b|\bmusk|spacex|starship|\bmars\b|\bgrok\b|galaxy|\bspace", ""),
+    ("trump", "🇺🇸", "Trump and US politics", r"trump(?!et)|\bmaga\b|\bmelania|\bbiden|\bvance\b|republican|democrat|white house", ""),
+    ("elon", "🚀", "Elon Musk", r"\belon\b|\bmusk\b|elonmusk|spacex|starship|\bgrok\b", ""),
     ("wojak", "😢", "Wojak and Soyjak", r"wojak|soyjak|chad\b|\bnpc\b", ""),
 ]
 _STORY_RE = [(s, re.compile(s[3], re.I if s[0] != "ai" else 0)) for s in STORIES]
@@ -194,17 +194,17 @@ def _key(c: NarrativeCoin) -> str:
 
 def _theme(tid: str, emoji: str, name: str, why: str, coins: list[NarrativeCoin], hot: int, usual: float) -> Narrative | None:
     """`coins` most traded first. Copies of one coin count once."""
-    alive = [c for c in coins if c.change_24h_pct > CRASHED]
     first: dict[str, NarrativeCoin] = {}
-    for c in alive:
-        first.setdefault(_key(c), c)
+    for c in coins:
+        if c.change_24h_pct > CRASHED:
+            first.setdefault(_key(c), c)
     if len(first) < MIN_COINS:
         return None
     times = (len({_key(c) for c in coins}) / hot) / max(usual, 1 / 20_000)
     return Narrative(id=tid, name=name, emoji=emoji, why=why, status="new" if times >= NEWS else "always",
-                     times_usual=round(times, 1), coin_count=len(first), crashed=len(coins) - len(alive),
+                     times_usual=round(times, 1), coin_count=len(first), crashed=len({_key(c) for c in coins} - set(first)),
                      coins_up=sum(c.change_24h_pct > 0 for c in first.values()),
-                     volume_24h_usd=sum(c.volume_24h_usd for c in alive), coins=list(first.values()))
+                     volume_24h_usd=sum(c.volume_24h_usd for c in first.values()), coins=list(first.values()))
 
 
 def _weight(t: Narrative) -> float:

@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 
 from .. import cg, survival
 from ..contracts import Fact, MoveEvent, Source, TokenRef, chance
-from ..text import token_text
+from ..text import same_address, token_text
 from ._common import (category_page, cget, fmt_age, fmt_pct, fmt_pct_prob, fmt_price, fmt_usd, gt_category_page,
                       hours_since, num, parse_ts, short_addr, tx_page)
 
@@ -19,6 +19,7 @@ NEW_POOL_LOOKBACK_H = 48          # pools / launchpad graduations newer than thi
 LARGE_TRADE_MIN_USD = 5_000       # a trade is "large" if >= max(this, LARGE_TRADE_RESERVE_SHARE * pool liquidity)
 LARGE_TRADE_RESERVE_SHARE = 0.01
 INSIGHT_LOOKBACK_H = 72
+WEEK_H = 168                      # the move is compared with the rest of its week
 GENERIC_CATEGORY_WORDS = ("Ecosystem", "Portfolio", "Alpha", "Spotlight", "TGE", "Launchpad", "Binance", "Coinbase",
                           "Made in", "Proof of", "Governance")
 
@@ -63,7 +64,7 @@ class Context:
             self.dex_names = {x["id"]: (x.get("attributes") or {}).get("name", x["id"])
                               for x in d.get("included") or [] if x.get("type") == "dex"}
             self.pools = d.get("data") or []
-            based = [p for p in self.pools if _rel_id(p, "base_token").split("_", 1)[-1] == t.address]
+            based = [p for p in self.pools if same_address(t.address, _rel_id(p, "base_token")[len(t.network) + 1:])]
             if based:
                 self.top = max(based, key=lambda p: num(p["attributes"].get("reserve_in_usd")) or 0)
         except Exception as e:
@@ -205,20 +206,26 @@ def volume_facts(ctx: Context) -> list[Fact]:
     recent = num((a.get("volume_usd") or {}).get("h" + ctx.event.window[:-1]))
     if recent is None:
         return []
-    d = cget(f"/onchain/networks/{ctx.token.network}/pools/{a['address']}/ohlcv/hour", {"limit": 169}, ttl=300)
+    d = cget(f"/onchain/networks/{ctx.token.network}/pools/{a['address']}/ohlcv/hour", {"limit": WEEK_H + 1}, ttl=300)
     candles = sorted(((d.get("data") or {}).get("attributes") or {}).get("ohlcv_list") or [], key=lambda c: -c[0])
-    prior = [c[5] for c in candles[h:]]
-    if len(prior) < max(6, h):
-        age = hours_since(parse_ts(a.get("pool_created_at")))
+    # Hours without a trade have no candle, so the baseline is counted in hours, not in candles.
+    age, now = hours_since(parse_ts(a.get("pool_created_at"))), datetime.now(timezone.utc).timestamp()
+    start, end = now - WEEK_H * 3600, now - h * 3600
+    prior = [c[5] for c in candles if start <= c[0] < end]
+    if age is not None:
+        hours = min(WEEK_H, age) - h
+    else:
+        hours = (end - max(start, min((c[0] for c in candles), default=end))) / 3600
+    if hours < max(6, h):
         return [Fact(f"Volume ({ctx.event.window})", f"{fmt_usd(recent)}; pool is only {fmt_age(age)} old, "
                      "no baseline yet", ctx.top_source)]
-    base = sum(prior) / len(prior) * h
+    base = sum(prior) / hours * h
     if base <= 0:
         return []
     ratio = recent / base
     return [Fact(f"Volume{" spike" if ratio >= 1.5 else ""} ({ctx.event.window})",
                  f"{fmt_usd(recent)} vs {fmt_usd(base)} average per {ctx.event.window} over prior "
-                 f"{fmt_age(len(prior))} ({ratio:.1f}x)", ctx.top_source)]
+                 f"{fmt_age(hours)} ({ratio:.1f}x)", ctx.top_source)]
 
 
 def holder_facts(ctx: Context) -> list[Fact]:

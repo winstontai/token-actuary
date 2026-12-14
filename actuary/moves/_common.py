@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import math
-import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,7 +16,7 @@ from typing import Any, Callable
 
 from .. import cg
 from ..config import DATA_DIR
-from ..limits import TTLCache
+from ..limits import TTLCache, write_whole
 
 MOVES_DIR = DATA_DIR / "moves"
 MOVES_DIR.mkdir(parents=True, exist_ok=True)
@@ -48,7 +47,7 @@ def disk_cached(name: str, ttl_s: float, fetch: Callable[[], Any], directory: Pa
         except ValueError:
             pass
     data = fetch()
-    path.write_text(json.dumps(data), encoding="utf-8")
+    write_whole(path, json.dumps(data))
     return data
 
 
@@ -60,10 +59,7 @@ def read_json(path: Path, default: Any) -> Any:
 
 
 def write_json(path: Path, data: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(f"{path.suffix}.{threading.get_ident()}.tmp")
-    tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
-    tmp.replace(path)
+    write_whole(path, json.dumps(data, indent=1))
 
 
 # ---------------------------------------------------------------- parsing

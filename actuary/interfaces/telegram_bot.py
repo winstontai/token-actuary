@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import hashlib
 import logging
 import math
 import os
@@ -29,7 +30,7 @@ from telegram.ext import (Application, ApplicationBuilder, CallbackQueryHandler,
 
 from .. import cg, llm, moves, watcher
 from ..contracts import Narrative, NarrativeReport, TokenRef
-from ..limits import Allowance
+from ..limits import Allowance, TTLCache
 from . import plain, render, tools
 from .agent import Agent
 from .store import SubscriptionStore
@@ -41,6 +42,7 @@ SCAN_SECONDS = int(os.environ.get("ACTUARY_SCAN_SECONDS", "600"))
 MOVE_THRESHOLD_PCT = float(os.environ.get("ACTUARY_MOVE_THRESHOLD_PCT", "30"))
 BLIND_AFTER_S = 1800       # tell people when their wallet could not be read for this long
 HISTORY_TURNS = 3
+WATCH_TOKENS = 500         # every one of them is priced every 10 minutes
 MAX_JOBS = 24              # lookups running at once, for everybody together
 ANSWER_TIMEOUT_S = 75
 
@@ -106,8 +108,12 @@ def _limits(context) -> Limits:
     return context.bot_data.setdefault("limits", Limits())
 
 
+def _person(update: Update) -> int:
+    return getattr(getattr(update, "effective_user", None), "id", None) or update.effective_chat.id
+
+
 async def _allowed(update: Update, context, allowance: Allowance, what: str) -> bool:
-    who = getattr(getattr(update, "effective_user", None), "id", None) or update.effective_chat.id
+    who = _person(update)
     wait = allowance.wait(who)
     if not wait:
         return True
@@ -210,9 +216,20 @@ async def _look_up(update: Update, context, query: str) -> None:
                                   f"({found.token.network}, {found.token.address}).")
 
 
+_long_data = TTLCache(5000)                           # what a button stands for when that is over Telegram's 64 bytes (Sui addresses)
+
+
+def _button(label: str, data: str) -> InlineKeyboardButton:
+    if len(data.encode()) > 64:
+        kind, _, rest = data.partition(":")
+        data = f"{kind}:#{hashlib.sha256(rest.encode()).hexdigest()[:16]}"
+        _long_data.put(data, rest)
+    return InlineKeyboardButton(label, callback_data=data)
+
+
 def _rows(buttons: list[tuple[str, str]], per_row: int) -> InlineKeyboardMarkup | None:
-    fits = [InlineKeyboardButton(label, callback_data=data) for label, data in buttons if len(data.encode()) <= 64]   # Telegram's limit
-    return InlineKeyboardMarkup([fits[i:i + per_row] for i in range(0, len(fits), per_row)]) if fits else None
+    made = [_button(label, data) for label, data in buttons]
+    return InlineKeyboardMarkup([made[i:i + per_row] for i in range(0, len(made), per_row)]) if made else None
 
 
 def _theme_buttons(r: NarrativeReport) -> InlineKeyboardMarkup | None:
@@ -244,7 +261,11 @@ async def _answer_tap(update: Update) -> str:
         await update.callback_query.answer()
     except BadRequest:                                # pressed long ago: the reply still comes
         pass
-    return (update.callback_query.data or "").partition(":")[2]
+    data = update.callback_query.data or ""
+    rest = data.partition(":")[2]
+    if rest.startswith("#") and (rest := _long_data.get(data, 7 * 86400)) is None:
+        raise tools.ToolInputError("that button is too old. Send /narratives for a new list.")
+    return rest
 
 
 @guarded
@@ -298,23 +319,30 @@ async def cmd_watch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     network = (args[1] if len(args) > 1 else "solana").lower()
     if wallet.startswith("0x") or network not in ("solana", "sol"):
         return await send_html(update, "I can only watch Solana wallets for now.")
-    network = "solana"
-    try:
-        added = _store(context).add(update.effective_chat.id, wallet, network)
+    store, chat, who = _store(context), update.effective_chat.id, _person(update)
+    try:                                              # look first, keep it after: a place is only for a wallet worth watching
+        new = store.room(chat, wallet, by=who)
+        report = await _lookup(update, context, tools.wallet_report, wallet)
+        if report is None:
+            return
+        if new and not report.holdings:
+            raise tools.ToolInputError(f"I found nothing worth ${watcher.MIN_VALUE_USD:.0f} or more in that wallet, so there is "
+                                       "nothing to watch yet.")
+        if new and len(report.holdings) + report.hidden > WATCH_TOKENS:
+            raise tools.ToolInputError(f"That wallet holds over {WATCH_TOKENS} different tokens, too many for me to watch. "
+                                       "Send me its address for a one-time check.")
+        added = store.add(chat, wallet, by=who)
+    except tools.ToolInputError:
+        raise
     except ValueError as exc:
         return await send_html(update, f"⚠️ {render.esc(exc)}")
-    head = (f"👀 {'Watching' if added else 'Already watching'}. I look every {max(1, SCAN_SECONDS // 60)} min and "
-            "message you when something doubles, crashes, loses its liquidity or gets riskier.\n\n")
-    try:
-        report = await _lookup(update, context, tools.wallet_report, wallet, network)
-    except tools.ToolInputError:                      # a wallet that can't be checked can't be watched either
-        if added:
-            _store(context).remove(update.effective_chat.id, wallet)
-        raise
     except (Busy, asyncio.TimeoutError, cg.DataUnavailable, cg.CoinGeckoError) as exc:
         log.warning("first report for a watched wallet failed: %s", type(exc).__name__)
-        report = None                                 # it is being watched all the same
-    await send_html(update, head + (render.render_wallet(report) if report else "I couldn't make the first report just now. Send the same /watch again in a few minutes to see it."))
+        return await send_html(update, "📡 I couldn't check that wallet just now" + (", so I'm not watching it yet" if new else
+                                       ". I'm still watching it") + ". Send the same /watch again in a few minutes.")
+    head = (f"👀 {'Watching' if added else 'Already watching'}. I look every {max(1, SCAN_SECONDS // 60)} min and "
+            "message you when something doubles, crashes, loses its liquidity or gets riskier.\n\n")
+    await send_html(update, head + render.render_wallet(report))
 
 
 @guarded
@@ -396,7 +424,8 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     await _typing(update, context)
     history: list[dict] = context.chat_data.setdefault("history", [])
-    reply = await _work(context, agent.answer, question[:1000], list(history))
+    reply = await _work(context, agent.answer, question[:1000], list(history),
+                        lambda: not _limits(context).lookup.wait(_person(update)))
     _remember(context, question, reply.text)
     html = (render.STUB_BADGE + "\n" if reply.is_stub else "") + render.md_to_html(reply.text)
     if reply.unverified:

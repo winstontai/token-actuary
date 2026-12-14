@@ -136,6 +136,11 @@ def _describe(token: TokenRef, d: dict) -> dict:
     reserve = _float(d["token"].get("total_reserve_in_usd"))
     use_listed = bool(listed and len(listed.close) > LISTED_MIN_DAYS)
     big = age > ESTABLISHED_DAYS or (cap or 0) >= ESTABLISHED_CAP or (reserve or 0) >= ESTABLISHED_RESERVE
+    if listed and not use_listed and not d["ohlcv"]:
+        # Trades on exchanges only, or no pool we can read: no candles says nothing about whether it trades.
+        out.update(status="unknown", why=f"listed on CoinGecko for under {LISTED_MIN_DAYS} days, and no onchain trading to go by")
+        flags.append(f"NO ODDS: CoinGecko has priced it for under {LISTED_MIN_DAYS} days and it has no onchain trading history")
+        return out
     series = listed if use_listed else M.daily_series(d["ohlcv"], pool_born or min(births))
     complete = (now.date() - series.start).days
 
@@ -145,6 +150,9 @@ def _describe(token: TokenRef, d: dict) -> dict:
         # the pool we read opened when the token left its launchpad: earlier days traded elsewhere
         if grad := M.parse_ts(lp.get("completed_at")):
             alive_until = (grad.date() - series.start).days
+    if not use_listed and d["pools"] and (opened := M.parse_ts(d["pools"][0]["attributes"].get("pool_created_at"))):
+        # the same when the biggest pool is younger than the token
+        alive_until = max(alive_until, (opened.date() - series.start).days)
     dead = M.dead_days(series, alive_until, gaps_unknown=use_listed)
     if M.dead_now(dead, complete):
         if fall := M.collapse(series, complete):

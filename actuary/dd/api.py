@@ -13,7 +13,7 @@ from typing import Any
 
 from .. import cg
 from ..config import DATA_DIR
-from ..limits import TTLCache
+from ..limits import TTLCache, write_whole
 
 CACHE_DIR = DATA_DIR / "dd_cache"
 DAY = 24 * 3600
@@ -47,8 +47,7 @@ def _cached(name: str, ttl: float, fetch) -> Any:
             except ValueError:
                 pass
         data = fetch()
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(data), encoding="utf-8")
+        write_whole(path, json.dumps(data))
         _lists[path] = (path.stat().st_mtime, data)
         return data
 

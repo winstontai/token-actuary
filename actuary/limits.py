@@ -11,6 +11,21 @@ from pathlib import Path
 from typing import Any, Hashable
 
 
+def write_whole(path: Path, text: str) -> None:
+    """The bot and the MCP server share these files: neither may ever read one that is half written."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f"{path.suffix}.{os.getpid()}-{threading.get_ident()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    for attempt in range(5):
+        try:
+            return os.replace(tmp, path)
+        except PermissionError:                       # Windows: somebody is reading it this very moment
+            if attempt == 4:
+                tmp.unlink(missing_ok=True)
+                raise
+            time.sleep(0.05)
+
+
 class TTLCache:
     """Thread-safe, forgets the oldest entries past `size`."""
 

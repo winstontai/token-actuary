@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from .. import cg
 from ..contracts import TokenRef
 from ..survival import COIN_OF
+from ..text import same_address
 from . import api
 from .fmt import num
 from .links import ALIASES, find_url, read_link
@@ -33,14 +34,10 @@ def is_address(q: str) -> bool:
     return bool(BASE58.match(q) or EVM.match(q))
 
 
-def _same_addr(a: str, b: str) -> bool:
-    return a.lower() == b.lower() if a.startswith("0x") else a == b
-
-
 def _coin_by_address(address: str) -> dict | None:
     for c in api.coins_list():
         for addr in (c.get("platforms") or {}).values():
-            if addr and _same_addr(addr, address):
+            if addr and same_address(addr, address):
                 return c
     return None
 

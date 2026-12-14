@@ -135,26 +135,44 @@ def md_to_html(md: str) -> str:
     return "\n".join(lines).strip()
 
 
-def chunk(text: str, limit: int = TELEGRAM_LIMIT - 96) -> list[str]:
-    """Split on line boundaries so every message stays under Telegram's limit."""
-    if visible_len(text) <= MAX_VISIBLE:               # Telegram does not count tags and link targets
+_ATOM = re.compile(r"<[^>]+>|&#?\w+;|.", re.S)      # what a message may not be cut inside of
+
+
+def chunk(text: str, limit: int | None = None) -> list[str]:
+    """Split on line boundaries so every message stays under Telegram's limit. Formatting that is open at a cut is closed
+    there and opened again in the next message: Telegram refuses a message with half a tag pair."""
+    limit = limit or MAX_VISIBLE
+    if visible_len(text) <= limit:                     # Telegram does not count tags and link targets
         return [text]
-    parts, cur = [], ""
-    for line in text.split("\n"):
-        while len(line) > limit:                       # pathological single line
-            if cur:
-                parts.append(cur)
-                cur = ""
-            parts.append(line[:limit])
-            line = line[limit:]
-        candidate = f"{cur}\n{line}" if cur else line
-        if len(candidate) > limit:
-            parts.append(cur)
-            cur = line
-        else:
-            cur = candidate
-    if cur.strip():
-        parts.append(cur)
+    parts: list[str] = []
+    cur, used, opened = "", 0, []
+
+    def put(piece: str) -> None:
+        nonlocal cur, used
+        cur, used = cur + piece, used + visible_len(piece)
+        for tag in _TAG.findall(piece):
+            if not tag.startswith("</"):
+                opened.append(tag)
+            elif opened:
+                opened.pop()
+
+    def cut() -> None:
+        nonlocal cur, used
+        if _TAG.sub("", cur).strip():
+            parts.append(cur + "".join(f"</{t[1:-1].split()[0]}>" for t in reversed(opened)))
+        cur, used = "".join(opened), 0
+
+    for i, line in enumerate(text.split("\n")):
+        size = visible_len(line)
+        if used + size + 1 > limit and used:
+            cut()
+        elif i:
+            put("\n")
+        for piece in [line] if size <= limit else _ATOM.findall(line):
+            if used + visible_len(piece) > limit:      # only inside a line longer than a whole message
+                cut()
+            put(piece)
+    cut()
     return parts or [""]
 
 

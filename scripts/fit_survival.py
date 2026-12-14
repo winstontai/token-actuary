@@ -62,8 +62,19 @@ def lines(p: Path) -> Iterator[dict]:
 
 # ---------------- loading ----------------
 
+def pool_reserves() -> dict[str, float]:
+    """What was left in each pool when the launches were pulled. A token that moved to a new pool (a graduation) left an
+    empty one behind, and the manifest used to hold the reserve of that old pool."""
+    out = {}
+    for p in (RAW_DIR / "multi").glob("*.json"):
+        for x in json.loads(p.read_text(encoding="utf-8")).get("included", []):
+            if x.get("type") == "pool":
+                out[x["attributes"]["address"]] = float(x["attributes"].get("reserve_in_usd") or 0)
+    return out
+
+
 def load_launches() -> tuple[list[Past], dict[str, int]]:
-    out, seen = [], set()
+    out, seen, reserves = [], set(), pool_reserves()
     dropped = {"older than its pool": 0, "no candles": 0, "flat price": 0}
     for r in lines(RAW_DIR / "manifest.jsonl"):
         p = RAW_DIR / "ohlcv" / f"{r.get('main_pool')}.json"
@@ -89,7 +100,7 @@ def load_launches() -> tuple[list[Past], dict[str, int]]:
         grad = M.parse_ts(lp.get("completed_at")) if lp.get("completed") else None
         first = max(0, (grad.date() - s.start).days) if grad and r["main_pool"] != r["pool"] else 0
         dead = M.dead_days(s, first or -1)              # curve phase traded in the other pool
-        gone = float(r.get("reserve_usd_now") or 0) < M.EMPTY_POOL_USD
+        gone = reserves.get(r["main_pool"], float(r.get("reserve_usd_now") or 0)) < M.EMPTY_POOL_USD
         out.append(Past(r["token"], s, dead, M.run_starts(dead, (fetched - s.start).days), first, worth=M.Worth.of(s, gone)))
     return out, dropped
 
@@ -365,6 +376,10 @@ def write_findings(sol: dict, listed: dict) -> None:
                 w(f"| {c['label']}{' (any or unknown size)' if 'cap=' not in k and t is listed else ' (size unknown)' if 'cap=unknown' in k else ''} | "
                   + " | ".join(usd(m[d]["typical"]) if d in m else "n/a" for d in days)
                   + (f" | {pc(end['up'])} | {pc(end['doubled'])} |" if end else " | n/a | n/a |"))
+        if t is sol:
+            w("\nWhy a row can say both \"99% died\" above and \"$90\" here: died means nearly nobody trades it any more. If its "
+              f"pool still holds money (${M.EMPTY_POOL_USD:,.0f} or more), the price stays where the last trade left it and a small "
+              "sale still goes through, so it isn't counted as $0. The bot adds a warning to such answers.")
         w(f"\nAfter doubling, what the first $100 (now $200 or more) became:\n")
         w("| group | tokens | 7 days later | 30 days later | all the profit gone after 30 days |\n|---|---|---|---|---|")
         for g, a in t["after_doubling"].items():

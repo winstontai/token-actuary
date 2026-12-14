@@ -29,11 +29,12 @@ $100 into $10 within a month. 17% doubled first. Only 7% were still up at the en
   Reddit post it was made after. Sales talk ("1000x") is left out, and a maker's words are marked as theirs.
 - **Says if it is trending**: its place on CoinGecko's trending lists, or a last hour far busier than its usual one.
 - **Shows what people are buying today and why** (`/narratives`): Year of the Goat, quantum, Christmas. It groups a few
-  hundred hot coins by what their names share, and compares that with all 20,000 coins on CoinGecko, so ten quantum coins
+  hundred hot coins by what their names share, and compares that with the 20,000 active coins on CoinGecko, so ten quantum coins
   are news and ten cats are not. Fake trading is left out first (one coin showed $267M from 2 trades). It also says how many
   coins of each story already crashed, and which names several different coins share.
-- **Watches wallets by itself** (`/watch`): looks every 10 minutes and messages you once when a holding crashes, loses its
-  liquidity, gets clearly riskier, or makes a big move, with the likely reasons.
+- **Watches wallets by itself** (`/watch`, Solana wallets): looks every 10 minutes and messages you once when a holding crashes,
+  loses its liquidity, gets clearly riskier, or makes a big move, with the likely reasons. Holdings under $10 are skipped, and
+  the risk check covers the 15 biggest, not counting SOL and dollar coins.
 - **Speaks up when you are winning**: when a holding doubles, it says what past ones did next. Of 254 launches that
   doubled, 68% had lost all of that profit 30 days later.
 - **Checks a swap price** (`/price WIF 0.12`) against CoinGecko's onchain price: allow, warn or block.
@@ -80,7 +81,7 @@ python ask.py https://dexscreener.com/solana/<pair>
 python ask.py odds BONK
 python ask.py narratives
 python ask.py <solana wallet>
-python -m pytest            # 340 tests, no keys or network needed
+python -m pytest            # 385 tests, no keys or network needed
 ```
 
 **Telegram bot:** get a token from [@BotFather](https://t.me/BotFather), put it in `.env` as `TELEGRAM_BOT_TOKEN`, then
@@ -92,7 +93,7 @@ python -m pytest            # 340 tests, no keys or network needed
 restarts, because it holds the watched wallets.
 
 **Claude is optional.** With `ANTHROPIC_API_KEY` set, the bot also answers longer questions ("why did WIF drop, and
-should I worry?") using the same tools, and every number in its reply is checked against the tool results. It also
+should I worry?") using the same tools, and lists any number in its reply that it can't trace to their results. It also
 writes the lore in plain words, looking it up on a few known sites (Wikipedia, Know Your Meme, crypto news). Without a
 key you read the original text. Spending stops at $1 a day by default.
 
@@ -103,7 +104,7 @@ Without it there is no product: the odds, the checks and the alerts are all Coin
 
 | For | Endpoints |
 |---|---|
-| Past launches, dead ones included | `/onchain/pools/megafilter` by pool age, `/onchain/networks/{n}/tokens/multi`, `/onchain/networks/{n}/pools/{p}/ohlcv/day` |
+| Past launches, dead ones included | `/onchain/pools/megafilter` by pool age, `/onchain/networks/{n}/tokens/multi`, `/onchain/networks/{n}/pools/{p}/ohlcv/day`, `/onchain/networks/{n}/tokens/{t}/info`, `/coins/{id}/market_chart/range` |
 | Past listed coins | `/coins/list` (active and `status=inactive`), `/coins/{id}/market_chart` |
 | Finding the token you mean | `/search`, `/onchain/search/pools`, `/coins/list` with platforms, `/onchain/networks` |
 | Red flags | `/onchain/networks/{n}/tokens/{t}/info`, `/top_holders`, `/pools`, `/coins/{id}`, `/coins/markets` |
@@ -111,7 +112,7 @@ Without it there is no product: the odds, the checks and the alerts are all Coin
 | Is it trending | `/search/trending`, `/onchain/networks/{n}/trending_pools`, `/onchain/networks/{n}/tokens/{t}/pools` |
 | What people are buying | `/onchain/pools/megafilter` across networks (trending, busiest, biggest, rising), `/coins/list` |
 | Why did it move | `/insights`, `/coins/categories`, `/onchain/categories/{id}/pools`, `/onchain/networks/{n}/pools/{p}/trades` and `/ohlcv/hour`, `/onchain/networks/{n}/trending_pools`, `/coins/top_gainers_losers` |
-| Wallet alerts | `/onchain/networks/{n}/tokens/multi` and `/pools/multi` |
+| Wallet alerts | `/onchain/simple/networks/solana/token_price/{t}`, `/simple/token_price/solana`, `/onchain/networks/{n}/tokens/multi`, `/pools/multi` and `/tokens/{t}/pools` |
 | Swap price check | `/onchain/simple/networks/{n}/token_price/{t}`, `/simple/price` |
 
 `status=inactive` and the pool-age filter matter most: a list of coins that still trade would hide every failure. All
@@ -126,8 +127,9 @@ requests share one daily budget, and its last fifth is kept for wallet alerts, s
 
 ## Built to be left alone
 
-- **No invented numbers.** Claude only words things. A written note with a number or link that isn't in the data is thrown
-  away and the plain version is sent.
+- **No invented numbers.** In token checks, lore and alerts Claude only words things: a text with a number or link that isn't
+  in the data is thrown away and the plain version is sent. In a free conversation the answer is kept, and any number above 3
+  that can't be traced to the data is listed under it as unverified.
 - **An outage is not a verdict.** If CoinGecko doesn't answer, the bot says so instead of showing low risk.
 - **Alerts arrive once.** They are written to disk before sending and retried for a day if Telegram is down.
 - **Strangers are expected.** Token names can't become links, mentions or fake verdicts; there are limits per person, and

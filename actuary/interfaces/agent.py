@@ -11,7 +11,7 @@ import logging
 import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 from . import tools
 
@@ -155,14 +155,18 @@ class Agent:
         )
 
     @staticmethod
-    def _exec(block) -> tuple[dict, dict | None]:
+    def _exec(block, may_look: Callable[[], bool]) -> tuple[dict, dict | None]:
         args = dict(block.input or {})
         try:
+            if not may_look():
+                raise tools.ToolInputError("this person has used up their lookups for now. Answer with what you already have and say so.")
             result = tools.run_tool(block.name, args)
             return {"type": "tool_result", "tool_use_id": block.id,
                     "content": json.dumps(result, default=str)}, result
         except tools.ToolInputError as exc:
             msg = f"Invalid arguments: {exc}"
+        except cg.QuotaExceeded:
+            msg = "Today's CoinGecko allowance is used up. Say that this can be checked again after midnight UTC."
         except (cg.DataUnavailable, cg.CoinGeckoError):
             msg = "CoinGecko is not answering right now. Say so; it says nothing about the token."
         except Exception:         # the details are for the log, not for a stranger's chat
@@ -170,7 +174,8 @@ class Agent:
             msg = "The tool failed. Say that this could not be checked right now."
         return {"type": "tool_result", "tool_use_id": block.id, "content": msg, "is_error": True}, None
 
-    def answer(self, question: str, history: list[dict] | None = None) -> AgentReply:
+    def answer(self, question: str, history: list[dict] | None = None, may_look: Callable[[], bool] = lambda: True) -> AgentReply:
+        """may_look() is asked before every tool call: one question can cost as many lookups as several commands."""
         messages: list[dict] = list(history or []) + [{"role": "user", "content": question}]
         calls: list[tuple[str, dict, dict | None]] = []
         response = None
@@ -185,7 +190,7 @@ class Agent:
             if response.stop_reason != "tool_use" or not tool_uses:
                 break
             with ThreadPoolExecutor(max_workers=min(4, len(tool_uses))) as pool:
-                outcomes = list(pool.map(self._exec, tool_uses))
+                outcomes = list(pool.map(lambda b: self._exec(b, may_look), tool_uses))
             for block, (_, result) in zip(tool_uses, outcomes):
                 calls.append((block.name, dict(block.input or {}), result))
             messages.append({"role": "user", "content": [tr for tr, _ in outcomes]})

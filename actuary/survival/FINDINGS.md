@@ -153,7 +153,7 @@ Typical = the middle result (median). Doubled = closed a day at 2x or more on th
 | Solana launches aged 1-2 days with $10k-100k of daily volume | $86 | $57 | $33 | 7.3% | 20.6% |
 | Solana launches aged 1-2 days with $1k-10k of daily volume | $95 | $82 | $70 | 17.1% | 14.7% |
 | Solana launches aged 1-2 days with under $1k of daily volume | $100 | $98 | $90 | 17.6% | 3.6% |
-| Solana launches aged 14-29 days with $10k-100k of daily volume | $92 | $60 | $25 | 12.4% | 12.4% |
+| Solana launches aged 14-29 days with $10k-100k of daily volume | $92 | $60 | $27 | 12.4% | 12.4% |
 | Solana launches aged 14-29 days with $1k-10k of daily volume | $97 | $81 | $51 | 14.8% | 19.1% |
 | Solana launches aged 14-29 days with under $1k of daily volume | $99 | $88 | $70 | 11.1% | 8.3% |
 | Solana launches aged 3-6 days with $100k or more of daily volume | $82 | $32 | $10 | 6.8% | 17.4% |
@@ -167,9 +167,11 @@ Typical = the middle result (median). Doubled = closed a day at 2x or more on th
 | Solana launches aged 60+ days with $1k-10k of daily volume | $99 | $94 | $76 | 25.7% | 11.1% |
 | Solana launches aged 60+ days with under $1k of daily volume | $100 | $94 | $79 | 24.9% | 13.3% |
 | Solana launches aged 7-13 days with $100k or more of daily volume | $82 | $40 | $13 | 11.5% | 14.8% |
-| Solana launches aged 7-13 days with $10k-100k of daily volume | $92 | $58 | $21 | 6.5% | 20.0% |
+| Solana launches aged 7-13 days with $10k-100k of daily volume | $92 | $58 | $22 | 6.5% | 20.0% |
 | Solana launches aged 7-13 days with $1k-10k of daily volume | $96 | $77 | $50 | 12.3% | 17.1% |
 | Solana launches aged 7-13 days with under $1k of daily volume | $100 | $90 | $73 | 14.8% | 7.3% |
+
+Why a row can say both "99% died" above and "$90" here: died means nearly nobody trades it any more. If its pool still holds money ($1,000 or more), the price stays where the last trade left it and a small sale still goes through, so it isn't counted as $0. The bot adds a warning to such answers.
 
 After doubling, what the first $100 (now $200 or more) became:
 
@@ -305,12 +307,12 @@ For tokens the tables had not seen. "Ended lower" should be near half: that is w
 
 | test | days | check-ins | typical, predicted | typical, seen | ended lower than predicted | doubled, predicted | doubled, seen |
 |---|---|---|---|---|---|---|---|
-| Solana launches: new tokens | 1 | 6,092 | $96 | $97 | 47.4% | 2.8% | 2.5% |
+| Solana launches: new tokens | 1 | 6,092 | $96 | $97 | 47.5% | 2.8% | 2.5% |
 | Solana launches: new tokens | 7 | 5,868 | $81 | $82 | 49.9% | 8.9% | 8.5% |
 | Solana launches: new tokens | 30 | 5,039 | $53 | $59 | 50.0% | 13.4% | 13.0% |
 | Solana launches: newer launches | 1 | 3,506 | $96 | $98 | 42.9% | 3.1% | 2.6% |
 | Solana launches: newer launches | 7 | 3,277 | $81 | $83 | 46.4% | 9.4% | 8.7% |
-| Solana launches: newer launches | 30 | 2,454 | $56 | $57 | 53.0% | 13.9% | 12.8% |
+| Solana launches: newer launches | 30 | 2,454 | $56 | $57 | 52.7% | 13.9% | 12.8% |
 | Listed coins: new tokens | 7 | 73,740 | $98 | $98 | 48.7% | 2.3% | 2.2% |
 | Listed coins: new tokens | 30 | 73,018 | $89 | $90 | 49.8% | 8.4% | 8.3% |
 | Listed coins: new tokens | 90 | 70,835 | $69 | $70 | 49.7% | 17.8% | 17.6% |

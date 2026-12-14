@@ -175,9 +175,9 @@ def test_price_check_verdicts(parts, quoted, verdict):
 
 
 def test_price_check_without_market_price_warns(parts, monkeypatch):
-    def boom(path, params=None):
-        raise RuntimeError("COINGECKO_API_KEY is not set")
-    monkeypatch.setattr(tools.cg, "get", boom)
+    def unknown(path, params=None):
+        raise tools.cg.CoinGeckoError(404, path, "not found")
+    monkeypatch.setattr(tools.cg, "get", unknown)
     out = tools.price_check("WIF", 1.0)
     assert out["verdict"] == "warn" and out["market_price_usd"] is None
 
@@ -245,7 +245,7 @@ def test_md_to_html_handles_telegram_and_markdownv2():
 def test_chunk_respects_telegram_limit():
     text = "\n".join(f"<b>line {i}</b> " + "x" * 90 for i in range(200))
     parts = render.chunk(text)
-    assert len(parts) > 1 and all(len(p) <= render.TELEGRAM_LIMIT for p in parts)
+    assert len(parts) > 1 and all(render.visible_len(p) <= render.TELEGRAM_LIMIT for p in parts)
     assert "\n".join(parts) == text
     for p in parts:
         assert_valid_html(p)

@@ -26,7 +26,7 @@ It does not need the Telegram or Anthropic keys.
 
 `query` is a ticker, name, CoinGecko id, contract/mint address, or a CoinGecko, GeckoTerminal or DEX Screener link. `network` is a
 GeckoTerminal network id (`solana`, `eth`, `base`, ...). Every result is
-`contracts.to_dict` JSON with `is_stub: true` while that part still serves demo data.
+JSON from `contracts.to_dict`. If CoinGecko can't be reached the tool returns an error, never a guess.
 
 ## Claude Desktop
 

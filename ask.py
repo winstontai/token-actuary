@@ -3,7 +3,7 @@
     python ask.py WIF                        full check
     python ask.py https://dexscreener.com/solana/<pair>
     python ask.py odds BONK                  chance it halves or dies
-    python ask.py price WIF 0.12             is this swap price fair?
+    python ask.py price WIF 0.12             is this swap price fair? (a network can follow: ... 0.12 eth)
     python ask.py insure WIF 500 30          risk as a pretend insurance fee
     python ask.py why WIF                    why did it move?
     python ask.py narratives                 what people are buying today
@@ -24,8 +24,8 @@ def answer(words: list[str]) -> str:
     cmd, rest = words[0].lower(), words[1:]
     if cmd == "odds" and rest:
         return render.render_odds(tools.odds_for(" ".join(rest)))
-    if cmd == "price" and len(rest) == 2:
-        return render.render_price(tools.price_verdict(rest[0], float(rest[1])))
+    if cmd == "price" and len(rest) in (2, 3):
+        return render.render_price(tools.price_verdict(rest[0], float(rest[1]), *rest[2:]))
     if cmd == "insure" and len(rest) >= 2:
         return render.render_quote(tools.quote_for(rest[0], float(rest[1]), int(rest[2]) if len(rest) > 2 else 30))
     if cmd == "why" and rest:

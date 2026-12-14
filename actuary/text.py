@@ -22,6 +22,11 @@ _OUR_SIGNS = re.compile("[\U0001F7E2\U0001F7E1\U0001F534\u26AA\u2705\u2611\u2714
                         "\U0001F6E1\U0001F4A5\U0001F6B1\U0001F49A\ufe0f]")
 
 
+def same_address(a: str, b: str) -> bool:
+    """0x addresses come in mixed or lower case, Solana's mean something else in another case."""
+    return a.lower() == b.lower() if a[:2].lower() == "0x" else a == b
+
+
 def one_line(text: object, limit: int) -> str:
     """Drop invisible and direction-changing characters, join lines, cap the length."""
     out, marks = [], 0

@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 
 from .. import cg
 from ..contracts import Fact, Source, TokenRef
-from ..text import one_line, token_text
+from ..text import defang, one_line, same_address, token_text
 from ..survival.model import is_honeypot
 from . import api
 from .fmt import age_text, day, esc, intc, minute, num, parse_ts, pct, short_addr, usd
@@ -160,9 +160,12 @@ def gather(token: TokenRef) -> Snapshot:
             age_src = ("GeckoTerminal pool", cg.pool_page(net, p0["attributes"]["address"]))
             age_val = f"{age_text(snap.age_days)} (oldest indexed pool created {minute(t0)})"
         if not snap.listed and top and snap.age_days and snap.age_days >= 7:
-            ohlcv = api.pool_ohlcv_day(net, top["attributes"]["address"], 8)
-            if len(ohlcv) >= 8:   # newest first: [ts, o, h, l, c, v]
-                ch7 = (ohlcv[0][4] / ohlcv[7][4] - 1) * 100 if ohlcv[7][4] else None
+            ohlcv = api.pool_ohlcv_day(net, top["attributes"]["address"], 9)
+            # Newest first: [ts, o, h, l, c, v]. Days without a trade have no row, so go by date: what it cost a week
+            # ago is the close of the last day it traded by then.
+            then = next((c[4] for c in ohlcv if c[0] <= now.timestamp() - 7 * 86400), None)
+            if then and ohlcv[0][4]:
+                ch7 = (ohlcv[0][4] / then - 1) * 100
                 if ch7 is not None:
                     snap.add("Market", "7d change (top pool)", pct(ch7), "GeckoTerminal pool",
                              cg.pool_page(net, top["attributes"]["address"]))
@@ -262,11 +265,11 @@ def gather(token: TokenRef) -> Snapshot:
     tg = links.get("telegram_channel_identifier") or info.get("telegram_handle")
     parts = []
     if web:
-        parts.append("website " + one_line(web[0].split("//")[-1].rstrip("/"), 60))
+        parts.append("website " + defang(one_line(web[0].split("//")[-1].rstrip("/"), 60)))
     if tw:
-        parts.append(f"X @{one_line(tw, 30)}")
+        parts.append(f"X {defang(one_line(tw, 30))}")
     if tg:
-        parts.append(f"Telegram {one_line(tg, 40)}")
+        parts.append(f"Telegram {defang(one_line(tg, 40))}")
     if info.get("discord_url"):
         parts.append("Discord")
     soc_src = ("CoinGecko", cpage) if coin else ("GeckoTerminal", tpage)
@@ -333,7 +336,7 @@ def _unlisted_comparables(snap: Snapshot, pools: list[dict], mcap: float | None)
         a = p.get("attributes") or {}
         fdv = num(a.get("fdv_usd")) or 0
         res = num(a.get("reserve_in_usd")) or 0
-        if base.endswith("_" + me) or base in seen or (fdv and res > 2 * fdv):  # self, dupes, fake liquidity
+        if same_address(me, base[len(net) + 1:]) or base in seen or (fdv and res > 2 * fdv):  # self, dupes, fake liquidity
             continue
         # A new pool is not a new token (e.g. a fresh BONK/USDC pool): on Solana keep SOL-paired launches only.
         if net == "solana" and quote != "solana_" + WSOL:

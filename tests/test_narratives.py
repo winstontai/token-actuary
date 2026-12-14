@@ -133,7 +133,7 @@ def test_one_rich_coin_does_not_carry_its_story_to_the_top(gecko):
 
 
 @pytest.mark.parametrize("text,story", [
-    ("吉羊羊", "goat-year"), ("GOATED Goated", "goat-year"), ("SANTAHAT Santa Hat", "christmas"), ("UGR UNITED GOLD RESERVE", "reserves"),
+    ("吉羊羊", "goat-year"), ("GOAT Year of the Goat", "goat-year"), ("CLAWNCH Clawnch", "claude"), ("CATANA Catana", "cats"), ("SPCX SpaceX", "elon"), ("SANTAHAT Santa Hat", "christmas"), ("UGR UNITED GOLD RESERVE", "reserves"),
     ("MOONCAT MOONCAT", "cats"), ("CATE Catecoin", "cats"), ("LOLCAT LOLCAT", "cats"), ("QOGE Quantum Doge", "dogs"), ("AgenC AgenC", "ai"),
     ("OpenGPT OpenGPT", "ai"), ("x NovaAI", "ai"), ("TRUMP OFFICIAL TRUMP", "trump"), ("CLAWDE CLAWDE", "claude")])
 def test_names_belong_to_the_right_story(text, story):
@@ -141,7 +141,11 @@ def test_names_belong_to_the_right_story(text, story):
 
 
 @pytest.mark.parametrize("text,story", [("CATALYST Catalyst", "cats"), ("EDU Education", "cats"), ("RAIN Rain", "ai"), ("SAN Santander", "christmas"),
-                                        ("PRESERVE Preserve", "reserves"), ("HOTDOGMA Dogmatic view", "cats")])
+                                        ("PRESERVE Preserve", "reserves"), ("HOTDOGMA Dogmatic view", "cats"),
+                                        ("GOAT Goatseus Maximus", "goat-year"), ("PUNCH One Punch Man", "monkeys"), ("WCLAW White Claw", "claude"),
+                                        ("CLAUDIA Claudia", "claude"), ("DUCAT Ducat", "cats"), ("X Catastrophe", "cats"),
+                                        ("CTL Cattle", "cats"), ("TRUMPET Trumpet", "trump"), ("DOGMA Dogma", "dogs"), ("UD UnderDog", "dogs"),
+                                        ("GAL Galaxy", "elon"), ("SPC Space Coin", "elon")])
 def test_names_that_only_look_like_it(text, story):
     assert story not in narratives.stories_in(text)
 
@@ -250,10 +254,21 @@ def test_a_story_that_is_gone_by_the_time_of_the_tap(gecko, tmp_path):
     assert "don't see that story" in replies(tap)[0]
 
 
-def test_addresses_too_long_for_a_button_are_left_out(gecko):
+def test_a_button_works_for_an_address_that_is_too_long_for_one(gecko, monkeypatch, tmp_path):
     gecko.pools = gecko.pools + [pool("SUIQ", "Quantum Sui", net="sui-network", addr="0x" + "a" * 64 + "::cat::CAT")]
     rows = bot._coin_buttons(by_id()["quantum"]).inline_keyboard
-    assert all(len(b.callback_data.encode()) <= 64 for r in rows for b in r) and sum(map(len, rows)) == 3
+    assert all(len(b.callback_data.encode()) <= 64 for r in rows for b in r) and sum(map(len, rows)) == 4
+    asked, sui = [], next(b.callback_data for r in rows for b in r if "SUIQ" in b.text)
+
+    async def note(update, context, query):
+        asked.append(query)
+    monkeypatch.setattr(bot, "_look_up", note)
+    ctx = make_context(SubscriptionStore(tmp_path / "s.json"))
+    asyncio.run(bot.on_coin_button(_tap(sui), ctx))
+    assert asked == ["0x" + "a" * 64 + "::cat::CAT sui-network"]
+    bot._long_data.clear()                                             # after a restart
+    asyncio.run(bot.on_coin_button(tap := _tap(sui), ctx))
+    assert "too old" in replies(tap)[0]
 
 
 def test_asking_in_words(gecko, tmp_path):

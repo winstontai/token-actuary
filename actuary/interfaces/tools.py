@@ -15,6 +15,7 @@ shared `cg.get` client.
 from __future__ import annotations
 
 import logging
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -132,7 +133,7 @@ def quote_for(query: str, coverage_usd: float, days: int = 30, network: str | No
     try:
         coverage = float(coverage_usd)
         d = int(days)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ToolInputError("coverage_usd must be a number and days a whole number.") from None
     if not 0 < coverage <= 10_000_000:
         raise ToolInputError("coverage_usd must be between 0 and 10,000,000.")
@@ -214,23 +215,30 @@ class PriceVerdict:
 
 
 def onchain_price(token: TokenRef) -> tuple[float | None, Source | None]:
-    """CoinGecko onchain (GeckoTerminal) USD price, falling back to /simple/price for listed coins."""
-    try:
-        data = cg.get(f"/onchain/simple/networks/{token.network}/token_price/{token.address}")
-        prices = (data.get("data") or {}).get("attributes", {}).get("token_prices") or {}
-        for addr, value in prices.items():
-            if addr.lower() == token.address.lower() and value not in (None, ""):
-                return float(value), Source("CoinGecko onchain price", cg.token_page(token.network, token.address))
-    except Exception as exc:  # missing key, 404 for unknown token, network error
-        log.info("onchain price lookup failed for %s/%s: %s", token.network, token.address, exc)
-    if token.coingecko_id:
+    """CoinGecko onchain (GeckoTerminal) USD price, falling back to /simple/price for listed coins.
+    (None, None) = CoinGecko answered and has no price. No answer raises: an outage is not a verdict on the quote."""
+    outage: cg.CoinGeckoError | None = None
+
+    def ask(path: str, params: dict | None = None) -> dict:
+        nonlocal outage
         try:
-            data = cg.get("/simple/price", {"ids": token.coingecko_id, "vs_currencies": "usd"})
-            value = (data.get(token.coingecko_id) or {}).get("usd")
-            if value is not None:
-                return float(value), Source("CoinGecko price", cg.coin_page(token.coingecko_id))
-        except Exception as exc:
-            log.info("simple price lookup failed for %s: %s", token.coingecko_id, exc)
+            return cg.get(path, params) or {}
+        except cg.CoinGeckoError as exc:
+            log.info("price lookup failed for %s/%s: %s", token.network, token.address, exc)
+            outage = outage if exc.not_found else exc
+            return {}
+
+    data = ask(f"/onchain/simple/networks/{token.network}/token_price/{token.address}")
+    prices = ((data.get("data") or {}).get("attributes") or {}).get("token_prices") or {}
+    for addr, value in prices.items():
+        if addr.lower() == token.address.lower() and value not in (None, ""):
+            return float(value), Source("CoinGecko onchain price", cg.token_page(token.network, token.address))
+    if token.coingecko_id:
+        data = ask("/simple/price", {"ids": token.coingecko_id, "vs_currencies": "usd"})
+        if (value := (data.get(token.coingecko_id) or {}).get("usd")) is not None:
+            return float(value), Source("CoinGecko price", cg.coin_page(token.coingecko_id))
+    if outage:
+        raise cg.DataUnavailable("CoinGecko isn't answering right now, so the quote could not be checked.") from outage
     return None, None
 
 
@@ -240,19 +248,19 @@ def price_verdict(query: str, quoted_price_usd: float, network: str | None = Non
         quoted = float(quoted_price_usd)
     except (TypeError, ValueError):
         raise ToolInputError("quoted_price_usd must be a number.") from None
-    if quoted <= 0:
-        raise ToolInputError("quoted_price_usd must be positive.")
-    if not 0 < warn_pct < block_pct:
+    if not (math.isfinite(quoted) and quoted > 0):      # every comparison with NaN is False: it must not get a verdict
+        raise ToolInputError("quoted_price_usd must be a positive number.")
+    if not (0 < warn_pct < block_pct and math.isfinite(block_pct)):
         raise ToolInputError("need 0 < warn_pct < block_pct.")
     token = resolve(query, network)
     market, source = onchain_price(token)
     if market is None or market <= 0:
         return PriceVerdict(token, quoted, None, None, "warn",
-                            "CoinGecko has no onchain price for this token, so the quote cannot be checked. "
+                            "CoinGecko has no price for this token, so the quote cannot be checked. "
                             "Treat it as unverified.", warn_pct, block_pct)
     dev = (quoted - market) / market * 100
     side = "above" if dev > 0 else "below"
-    base = f"Quote {usd(quoted)} is {abs(dev):.1f}% {side} the CoinGecko onchain price {usd(market)}"
+    base = f"Quote {usd(quoted)} is {abs(dev):.1f}% {side} the {source.label} {usd(market)}"
     if abs(dev) <= warn_pct:
         verdict, reason = "allow", f"{base}: within {warn_pct:g}%."
     elif abs(dev) <= block_pct:

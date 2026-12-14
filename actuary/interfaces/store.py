@@ -1,7 +1,7 @@
 """Tiny JSON store for Telegram wallet subscriptions and alerts waiting to be delivered.
 
 File: data/telegram_subscriptions.json (data/ is gitignored).
-{"chats": {"<chat_id>": {"wallets": [{"wallet": "...", "network": "solana"}],
+{"chats": {"<chat_id>": {"wallets": [{"wallet": "...", "network": "solana", "by": <person, in groups>}],
                          "outbox": [{"html": "...", "at": <unix ts>}]}}}
 """
 from __future__ import annotations
@@ -19,6 +19,10 @@ log = logging.getLogger(__name__)
 DEFAULT_PATH = DATA_DIR / "telegram_subscriptions.json"
 MAX_WALLETS_PER_CHAT = int(os.environ.get("ACTUARY_WALLETS_PER_CHAT", "3"))
 MAX_WALLETS = int(os.environ.get("ACTUARY_MAX_WALLETS", "50"))     # all chats together: each one costs requests all day
+
+
+def _public(w: dict) -> dict:
+    return {"wallet": w["wallet"], "network": w["network"]}
 
 
 class SubscriptionStore:
@@ -47,19 +51,33 @@ class SubscriptionStore:
         tmp.write_text(json.dumps(self._data, indent=1), encoding="utf-8")
         os.replace(tmp, self.path)
 
-    def add(self, chat_id: int, wallet: str, network: str = "solana") -> bool:
-        """True if newly added. Raises ValueError when the chat is at its limit."""
+    def _room(self, chat_id: int, wallet: str, network: str, by: int | None) -> bool:
+        chats = self._data["chats"]
+        mine = chats.get(str(chat_id), {}).get("wallets", [])
+        if any(w["wallet"] == wallet and w["network"] == network for w in mine):
+            return False
+        # A private chat has its owner's id. `by` is kept for groups, so that nobody can open many groups to get more.
+        person = chat_id if by is None else by
+        theirs = sum(w.get("by", int(c)) == person for c, d in chats.items() for w in d["wallets"])
+        if max(len(mine), theirs) >= MAX_WALLETS_PER_CHAT:
+            raise ValueError(f"You can watch up to {MAX_WALLETS_PER_CHAT} wallets. /unwatch one first.")
+        watched = {(w["wallet"], w["network"]) for d in chats.values() for w in d["wallets"]}
+        if (wallet, network) not in watched and len(watched) >= MAX_WALLETS:
+            raise ValueError("I'm watching as many wallets as I can right now. /dd still works.")
+        return True
+
+    def room(self, chat_id: int, wallet: str, network: str = "solana", by: int | None = None) -> bool:
+        """False when it is watched already. Raises ValueError when this chat, this person or the bot is at its limit."""
         with self._lock:
-            chat = self._data["chats"].get(str(chat_id)) or {"wallets": []}
-            if any(w["wallet"] == wallet and w["network"] == network for w in chat["wallets"]):
+            return self._room(chat_id, wallet, network, by)
+
+    def add(self, chat_id: int, wallet: str, network: str = "solana", by: int | None = None) -> bool:
+        """True if newly added. Raises like room()."""
+        with self._lock:
+            if not self._room(chat_id, wallet, network, by):
                 return False
-            if len(chat["wallets"]) >= MAX_WALLETS_PER_CHAT:
-                raise ValueError(f"You can watch up to {MAX_WALLETS_PER_CHAT} wallets. /unwatch one first.")
-            watched = {(w["wallet"], w["network"]) for c in self._data["chats"].values() for w in c["wallets"]}
-            if (wallet, network) not in watched and len(watched) >= MAX_WALLETS:
-                raise ValueError("I'm watching as many wallets as I can right now. /dd still works.")
-            self._data["chats"][str(chat_id)] = chat
-            chat["wallets"].append({"wallet": wallet, "network": network})
+            chat = self._data["chats"].setdefault(str(chat_id), {"wallets": []})
+            chat["wallets"].append({"wallet": wallet, "network": network} | ({} if by in (None, chat_id) else {"by": by}))
             self._save()
             return True
 
@@ -79,11 +97,11 @@ class SubscriptionStore:
     def wallets(self, chat_id: int) -> list[dict]:
         with self._lock:
             chat = self._data["chats"].get(str(chat_id))
-            return [dict(w) for w in chat["wallets"]] if chat else []
+            return [_public(w) for w in chat["wallets"]] if chat else []
 
     def all(self) -> dict[int, list[dict]]:
         with self._lock:
-            return {int(cid): [dict(w) for w in c["wallets"]]
+            return {int(cid): [_public(w) for w in c["wallets"]]
                     for cid, c in self._data["chats"].items() if c["wallets"]}
 
     # ---- outbox: alerts are written down before they are sent and removed once Telegram took them

@@ -141,6 +141,8 @@ def process_day(day: int, hours: list[int], tokens_per_day: int, seen: set[str],
         elif top:
             # largest-liquidity pool, if it is not a different-quote dust pool
             main = top[0]["address"]
+        if main != rec["pool"]:                # judge the pool we follow, not the one it left behind
+            rec["reserve_usd_now"] = next((x.get("reserve_in_usd") for x in top if x["address"] == main), rec["reserve_usd_now"])
         rec.update({
             "token": base, "day": day, "main_pool": main, "symbol": t["attributes"].get("symbol"),
             "token_name": t["attributes"].get("name"), "n_top_pools": len(top),

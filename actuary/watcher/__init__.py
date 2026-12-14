@@ -247,7 +247,7 @@ def _pools(token: TokenRef, ttl: float) -> list[dict]:
             return []
         raise
     return [p for p in d.get("data") or [] if ((((p.get("relationships") or {}).get("base_token") or {}).get("data") or {})
-                                               .get("id", "")).split("_", 1)[-1] == token.address]
+                                               .get("id", "")).split("_", 1)[-1] == token.address]   # Solana only, so case matters
 
 
 def _reserve(pool: dict) -> float:
