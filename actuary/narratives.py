@@ -2,7 +2,8 @@
 
 CoinGecko's own theme list is fixed and slow: a new story is not in it, and its totals are full of fake trades (one
 coin showed $267M from 2 trades). So the stories are read from the hottest coins themselves:
-  1. take the coins that are hot across all networks, and drop the ones without real liquidity and real traders;
+  1. take the coins that are hot across all networks, and drop the ones without real liquidity and real traders, and
+     those whose trading is acted out by bots (staged.py): nearly half of the rest;
   2. group them by what their names have in common: known stories (STORIES) and any other word that several share;
   3. compare with the names of all 20,000 coins on CoinGecko. Cats are always around. Ten quantum coins are news.
 """
@@ -15,14 +16,15 @@ import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
-from . import cg
+from . import cg, staged
 from .contracts import Narrative, NarrativeCoin, NarrativeReport, Source, TokenRef, now_utc
 from .dd import api
 from .dd.fmt import num, parse_ts
+from .limits import TTLCache
 
 log = logging.getLogger(__name__)
 
-FRESH_S = 15 * 60            # one report costs about 45 CoinGecko requests, so it is shared by everybody
+FRESH_S = 15 * 60            # one report costs about 130 CoinGecko requests, so it is shared by everybody
 STALE_S = 3600               # older than this is not "right now" any more
 MIN_COINS = 3                # different names; fewer is a coin, not a story
 NEWS = 4.0                   # this many times more common among hot coins than among all coins
@@ -78,6 +80,8 @@ _CAMEL = re.compile(r"(?<=[a-z])(?=[A-Z])")
 _SLUR = re.compile(r"n[i1]gg?[aer]|nigd|\bjew|kike|fagg|hitler|\bnazi|retard|rape\b|lives matter", re.I)      # never repeated
 
 _lock = threading.Lock()
+_verdicts = TTLCache(2000)                   # pool -> why its trading looks staged, "" when it looks real
+STAGED_S, REAL_S = 6 * 3600, 3600            # real ones are looked at again sooner
 _last: tuple[float, NarrativeReport] | None = None
 _usual: tuple[int, dict[str, float]] | None = None
 
@@ -114,7 +118,8 @@ def _ask(params: dict) -> dict | None:
         return None
 
 
-def hot_coins() -> list[NarrativeCoin]:
+def hot_coins() -> list[tuple[NarrativeCoin, dict]]:
+    """Each coin with its main pool, most traded first."""
     with ThreadPoolExecutor(8, thread_name_prefix="hot") as many:
         pages = list(many.map(_ask, _questions()))
     if sum(p is None for p in pages) > 0.25 * len(pages):
@@ -135,10 +140,10 @@ def hot_coins() -> list[NarrativeCoin]:
         if is_real(a):
             per_coin[tid].append(a)
     coins = [c for tid, ps in per_coin.items() if (c := _coin(tokens[tid], ps))]
-    return sorted(coins, key=lambda c: -c.volume_24h_usd)
+    return sorted(coins, key=lambda c: -c[0].volume_24h_usd)
 
 
-def _coin(token: dict, pools: list[dict]) -> NarrativeCoin | None:
+def _coin(token: dict, pools: list[dict]) -> tuple[NarrativeCoin, dict] | None:
     """None for what is not a bet on a story: shares, dollar coins, old coins that aren't moving."""
     symbol, name = token.get("symbol") or "", token.get("name") or ""
     if _PLUMBING.fullmatch(symbol) or _NOT_A_BET.search(name) or _SLUR.search(f"{symbol} {name}"):
@@ -152,7 +157,33 @@ def _coin(token: dict, pools: list[dict]) -> NarrativeCoin | None:
     if token.get("coingecko_coin_id") and change < RUNNING:          # an old coin with a new pool
         return None
     ref = TokenRef(token["network"], token["address"], symbol, name, token.get("coingecko_coin_id"))
-    return NarrativeCoin(ref, change, round(sum(num((p.get("volume_usd") or {}).get("h24")) or 0 for p in pools)))
+    return NarrativeCoin(ref, change, round(sum(num((p.get("volume_usd") or {}).get("h24")) or 0 for p in pools))), main
+
+
+def _pool_data(network: str, pool: str, what: str, params: dict | None = None):
+    try:
+        return (cg.get(f"/onchain/networks/{network}/pools/{pool}/{what}", params, retries=2) or {}).get("data")
+    except cg.QuotaExceeded:
+        raise
+    except cg.CoinGeckoError as e:
+        log.warning("narratives: %s", e)
+        return None
+
+
+def _closer(coin: NarrativeCoin, pool: dict) -> str:
+    """Why the trading looks staged, "" when it looks real or cannot be checked right now."""
+    key = (coin.token.network, pool.get("address"))
+    if (known := _verdicts.get(key, STAGED_S)) or (known := _verdicts.get(key, REAL_S)) is not None:
+        return known
+    trades = _pool_data(*key, "trades")
+    why = staged.by_trades([t.get("attributes") or {} for t in trades or []])
+    chart = None
+    if not why:
+        chart = _pool_data(*key, "ohlcv/minute", {"aggregate": 15, "limit": 96})
+        why = staged.by_chart(((chart or {}).get("attributes") or {}).get("ohlcv_list") or [])
+    if why or (trades is not None and chart is not None):
+        _verdicts.put(key, why or "")
+    return why or ""
 
 
 # --------------------------------------------------------------------------- the stories
@@ -235,6 +266,34 @@ def group(coins: list[NarrativeCoin], usual: dict[str, float]) -> list[Narrative
     return sorted(found, key=lambda t: (t.status != "new", -_weight(t)))
 
 
+def without_staged(hot: list[tuple[NarrativeCoin, dict]], usual: dict[str, float]) -> tuple[list[Narrative], int]:
+    """The stories without the coins whose trading is acted out, and how many coins were left out. Only coins that would be shown are looked at
+    closely; when one is out, a copy of it may take its place, so it goes round until every coin shown has been checked."""
+    mine = {id(c): p for c, p in hot}
+    first = [(c, why) for c, p in hot if c.change_24h_pct > CRASHED and (why := staged.by_numbers(p))]     # crashed ones are only counted
+    fake = [c for c, why in first if why not in (staged.TOO_NEW, staged.STOPPED_WHY)]
+    out, checked = {id(c) for c, _ in first}, set()
+    with ThreadPoolExecutor(8, thread_name_prefix="staged") as many:
+        while True:
+            themes = group([c for c, _ in hot if id(c) not in out], usual)
+            todo = list({id(c): c for t in themes for c in t.coins if id(c) not in checked}.values())
+            if not todo:
+                break
+            checked |= {id(c) for c in todo}
+            for c, why in zip(todo, many.map(lambda c: _closer(c, mine[id(c)]), todo)):
+                if why:
+                    fake.append(c)
+                    out.add(id(c))
+    names: dict[str, set[str]] = defaultdict(set)
+    for c in fake:
+        text = _text(c.token.symbol, c.token.name)
+        for key in stories_in(text) | {"word-" + w for w in words_in(text)}:
+            names[key].add(_key(c))
+    for t in themes:
+        t.staged = len(names[t.id] - {_key(c) for c in t.coins})
+    return themes, len(out)
+
+
 def copies(coins: list[NarrativeCoin]) -> dict[str, int]:
     """Names that several different coins use right now: buying the wrong one is easy."""
     seen: dict[str, set[str]] = defaultdict(set)
@@ -255,8 +314,9 @@ def look() -> NarrativeReport:
         if _last and time.time() - _last[0] < FRESH_S:
             return _last[1]
         try:
-            coins = hot_coins()
-            report = NarrativeReport(themes=group(coins, _usual_shares()), coins_looked_at=len(coins), copied=copies(coins),
+            hot = hot_coins()
+            themes, left_out = without_staged(hot, _usual_shares())
+            report = NarrativeReport(themes=themes, coins_looked_at=len(hot), copied=copies([c for c, _ in hot]), left_out=left_out,
                                      source=Source("GeckoTerminal", "https://www.geckoterminal.com/"))
         except (cg.DataUnavailable, cg.CoinGeckoError):
             if _last and time.time() - _last[0] < STALE_S:            # it says how old it is

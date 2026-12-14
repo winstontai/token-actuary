@@ -32,14 +32,32 @@ CATS = [pool("MOONCAT", day=900_000), pool("BITCAT", "Bitcat"), pool("菜猫猫"
 FILLER = [pool(f"F{i}", f"Filler{chr(97 + i // 26)}{chr(97 + i % 26)}", 20_000) for i in range(60)]
 
 
+def chart(*moves):
+    """15-minute candles after the launch one; 1.1 = +10%."""
+    rows, price = [[0, 1, 1, 1, 1, 100]], 1.0
+    for i, m in enumerate(moves, 1):
+        rows.append([i * 900, price, max(price, price * m), min(price, price * m), price * m, 100])
+        price *= m
+    return rows[::-1]
+
+
+REAL_TRADES = [{"kind": "buy" if i % 2 else "sell", "volume_in_usd": str(5 + i), "tx_from_address": f"w{i}"} for i in range(100)]
+REAL_CHART = chart(*[1.3, 0.8, 1.1, 0.95] * 5)
+
+
 @pytest.fixture
 def gecko(monkeypatch):
-    state = SimpleNamespace(pools=QUANTUM + CATS + FILLER, calls=[], broken=lambda p: False)
+    narratives._verdicts.clear()
+    state = SimpleNamespace(pools=QUANTUM + CATS + FILLER, calls=[], broken=lambda p: False, trades={}, charts={})
 
     def get(path, params=None, retries=4):
         state.calls.append(params)
         if state.broken(params):
             raise cg.CoinGeckoError(0, path, "down")
+        if path.endswith("/trades"):
+            return {"data": [{"attributes": t} for t in state.trades.get(path.split("/")[5], REAL_TRADES)]}
+        if path.endswith("/ohlcv/minute"):
+            return {"data": {"attributes": {"ohlcv_list": state.charts.get(path.split("/")[5], REAL_CHART)}}}
         assert path == "/onchain/pools/megafilter"
         ps = state.pools if params["page"] == 1 else []
         return {"data": [p[0] for p in ps], "included": [p[1] for p in ps]}
@@ -164,14 +182,14 @@ def test_one_report_is_shared(gecko):
     narratives.look()
     n = len(gecko.calls)
     tools.hot_narratives("cats")
-    assert len(gecko.calls) == n and n <= 50
+    assert len(gecko.calls) == n and n <= 65
 
 
 def test_outage_says_so_instead_of_nothing_is_hot(gecko):
     gecko.broken = lambda p: True
     with pytest.raises(cg.DataUnavailable):
         narratives.look()
-    gecko.broken = lambda p: p["page"] == 9                                       # a few pages missing is fine
+    gecko.broken = lambda p: (p or {}).get("page") == 9                                     # a few pages missing is fine
     assert "quantum" in by_id()
 
 

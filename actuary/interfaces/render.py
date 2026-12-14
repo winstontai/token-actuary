@@ -616,8 +616,9 @@ def _coin(c: NarrativeCoin) -> str:
     return f"{link(c.token.symbol or short_addr(c.token.address), token_page_url(c.token))} {_change(c)}"
 
 
-def _crashed(n: Narrative) -> str:
-    return f"\U0001f480 {n.crashed} more already crashed 90%" if n.crashed else ""
+def _left_out(n: Narrative) -> list[str]:
+    parts = [f"\U0001f480 {n.crashed} more already crashed 90%"] if n.crashed else []
+    return [" \u00b7 ".join(parts + ([f"\U0001f3ad {n.staged} more with staged trading"] if n.staged else []))] if parts or n.staged else []
 
 
 @credited()
@@ -629,8 +630,7 @@ def render_narratives(r: NarrativeReport) -> str:
         if n.why:
             lines.append(f"<i>{esc(n.why)}</i>")
         lines.append(" \u00b7 ".join(_coin(c) for c in n.coins[:SHOWN_COINS]))
-        if n.crashed:
-            lines.append(_crashed(n))
+        lines += _left_out(n)
     if len(lines) == 1:
         lines += ["", "No new story stands out right now."]
     if usual := [n for n in r.themes if n.status == "always"][:4]:
@@ -639,7 +639,8 @@ def render_narratives(r: NarrativeReport) -> str:
         lines += ["", "⚠️ <b>Same name, different coins:</b> " + ", ".join(f"{esc(k)} ({v})" for k, v in list(r.copied.items())[:4])
                   + ". Check the address."]
     when = f"Checked {mins} min ago. " if mins >= 2 else ""
-    return "\n".join(lines + ["", f"<i>{when}From {r.coins_looked_at} hot coins. Price change and money are for 24 hours.</i>"])
+    left = f", {r.left_out} left out: too new, no longer traded or fake-looking" if r.left_out else ""
+    return "\n".join(lines + ["", f"<i>{when}From {r.coins_looked_at} hot coins{left}. Price change and money are for 24 hours.</i>"])
 
 
 @credited()
@@ -650,8 +651,6 @@ def render_narrative(n: Narrative) -> str:
     lines += ["", f"{n.coin_count} hot coins, {n.coins_up} up today, {money(n.volume_24h_usd)} traded"]
     lines.append(f"Names like this are {n.times_usual:,.0f}x more common than usual" if n.status == "new" else
                  "Always around, about as common as ever")
-    if n.crashed:
-        lines.append(_crashed(n))
-    lines.append("")
+    lines += _left_out(n) + [""]
     lines += [f"\u2022 {_coin(c)} \u00b7 {money(c.volume_24h_usd)}" for c in n.coins[:LISTED_COINS]]
     return "\n".join(lines + ["", "<i>Hot isn't safe. Tap a coin for its full check.</i>"])

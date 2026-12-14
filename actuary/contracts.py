@@ -166,6 +166,7 @@ class Narrative:
     crashed: int                      # more of them, already down 90% or more in 24 hours
     volume_24h_usd: float
     coins: list[NarrativeCoin]        # most traded first
+    staged: int = 0                   # more of them, left out because their trading looks acted out by bots
 
     def __post_init__(self) -> None:
         self.name = token_text(self.name, 40) or self.id
@@ -178,6 +179,7 @@ class NarrativeReport:
     copied: dict[str, int]            # symbols used by several different hot coins -> how many
     source: Source
     generated_at: datetime = field(default_factory=now_utc)
+    left_out: int = 0                 # of coins_looked_at, not in any story: too new, stopped or staged (staged.py)
 
 
 @dataclass

@@ -347,7 +347,7 @@ def hot_narratives(theme: str | None = None) -> dict:
     themes = [narrative_for(theme)] if theme and theme.strip() else None
     report = narratives_now()
     return {"themes": [_theme_dict(n, 12 if themes else 4) for n in themes or report.themes],
-            "same_name_different_coins": report.copied, "coins_looked_at": report.coins_looked_at,
+            "same_name_different_coins": report.copied, "coins_looked_at": report.coins_looked_at, "left_out": report.left_out,
             "source": to_dict(report.source), "generated_at": report.generated_at.isoformat(), "is_stub": False}
 
 
@@ -399,7 +399,7 @@ DESCRIPTIONS: dict[str, str] = {
         "The stories people are buying right now (Year of the Goat, quantum, Christmas, cats...), found by grouping a few "
         "hundred hot coins across networks by what their names share. status 'new' = far more common than usual among coins "
         "(times_usual), 'always' = always around. coin_count and coins_up are over 24 hours; `crashed` = more coins of the story "
-        "already down 90%+ today: always mention it. same_name_different_coins lists symbols several coins use, so a symbol is "
+        "already down 90%+ today: always mention it. `staged` = more coins of the story, left out because bots seem to act out their trading. same_name_different_coins lists symbols several coins use, so a symbol is "
         "not enough to buy one. Coins without real liquidity or with fake-looking trades are left out. Attention, never safety: "
         "use get_survival_odds or due_diligence with a coin's address and network before talking about any one coin. Use for "
         "'what's hot?', 'what's the meta?', 'which narrative is trending?', 'which quantum coins are there?'."),

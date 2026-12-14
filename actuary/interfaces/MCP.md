@@ -21,7 +21,7 @@ It does not need the Telegram or Anthropic keys.
 | `explain_move` | `query`, `network?`, `threshold_pct?` | `MoveNote` (+ `moved: true`), or `{moved: false}` |
 | `insurance_quote` | `query`, `coverage_usd`, `days?` (30), `network?` | `InsuranceQuote`: death probability and premium in USD |
 | `check_wallet` | `wallet`, `network?` (solana) | `{holdings: [Holding], warnings: [ExitWarning]}` |
-| `hot_narratives` | `theme?` | `{themes: [Narrative], same_name_different_coins}`: stories that hot coins share, new ones first, with how much more common than usual they are, their coins, how many are up and how many already crashed |
+| `hot_narratives` | `theme?` | `{themes: [Narrative], same_name_different_coins}`: stories that hot coins share, new ones first, with how much more common than usual they are, their coins, how many are up, how many already crashed and how many were left out for staged trading |
 | `price_check` | `query`, `quoted_price_usd`, `network?`, `warn_pct?` (2), `block_pct?` (8) | `{verdict: allow/warn/block, deviation_pct, market_price_usd, reason, sources}` |
 
 `query` is a ticker, name, CoinGecko id, contract/mint address, or a CoinGecko, GeckoTerminal or DEX Screener link. `network` is a

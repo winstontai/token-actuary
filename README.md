@@ -28,10 +28,11 @@ $100 into $10 within a month. 17% doubled first. Only 7% were still up at the en
 - **Tells its lore**: why the coin was made, from CoinGecko, from what its maker wrote into the token, or from the X or
   Reddit post it was made after. Sales talk ("1000x") is left out, and a maker's words are marked as theirs.
 - **Says if it is trending**: its place on CoinGecko's trending lists, or a last hour far busier than its usual one.
-- **Shows what people are buying today and why** (`/narratives`): Year of the Goat, quantum, Christmas. It groups a few
+- **Shows what people are buying today and why** (`/narratives`): Year of the Goat, Bitcoin runes, quantum. It groups a few
   hundred hot coins by what their names share, and compares that with the 20,000 active coins on CoinGecko, so ten quantum coins
-  are news and ten cats are not. Fake trading is left out first (one coin showed $267M from 2 trades). It also says how many
-  coins of each story already crashed, and which names several different coins share.
+  are news and ten cats are not. Coins whose trading is acted out by bots are left out first: nobody but buyers, the
+  same wallets buying and selling the same amount, $1 trades, or a price that only goes up. On 14 Dec 2026 about half of the hot
+  coins were left out this way, or for being under an hour old or no longer traded. It also says how many coins of each story already crashed, and which names several different coins share.
 - **Watches wallets by itself** (`/watch`, Solana wallets): looks every 10 minutes and messages you once when a holding crashes,
   loses its liquidity, gets clearly riskier, or makes a big move, with the likely reasons. Holdings under $10 are skipped, and
   the risk check covers the 15 biggest, not counting SOL and dollar coins.
@@ -81,7 +82,7 @@ python ask.py https://dexscreener.com/solana/<pair>
 python ask.py odds BONK
 python ask.py narratives
 python ask.py <solana wallet>
-python -m pytest            # 385 tests, no keys or network needed
+python -m pytest            # 404 tests, no keys or network needed
 ```
 
 **Telegram bot:** get a token from [@BotFather](https://t.me/BotFather), put it in `.env` as `TELEGRAM_BOT_TOKEN`, then
@@ -142,6 +143,7 @@ ask.py, run_bot.py, run_mcp.py   terminal, Telegram, MCP
 actuary/survival/                past-token tables and odds
 actuary/dd/                      token lookup, red flags, lore and trend
 actuary/narratives.py            what people are buying today
+actuary/staged.py                spots trading acted out by bots
 actuary/moves/                   big moves and their likely reasons
 actuary/watcher/                 wallets and alerts
 actuary/interfaces/              Telegram, MCP and Claude, all on the same tools
